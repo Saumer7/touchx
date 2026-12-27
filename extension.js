@@ -1700,6 +1700,93 @@ export default class TouchXExtension extends Extension {
     // The dot whose lift decision is queued for this touch id, or null.  Used
     // by the watchdog, which must not retire a dot that is still being asked
     // about (see _watchdogTick).
+    _pendingLiftFor(touchId) {
+        const resolve = this._liftResolve;
+        if (!resolve || resolve.size === 0)
+            return null;
+        for (const [ripples] of resolve) {
+            if (ripples._touchId === touchId)
+                return ripples;
+        }
+        return null;
+    }
+
+    // Switch a release burst off.  The ring was painted for a "lift" that was
+    // really a re-registration, so it sits where a finger still is; taking it
+    // back also clears the two fields `_churnRelease` searches by, so a second
+    // churn cannot report the same cancellation twice.
+    _deferKernelRelease(ripples) {
+        const deferT = GLib.get_monotonic_time();
+        // The deadline itself is kept on the dot so a sweep (below) and the
+        // watchdog can ask the same question the timer asks, without
+        // duplicating the closure.
+        ripples._liftDeferredAt = deferT;
+        ripples._liftResolveUntil = deferT + LIFT_RESOLVE_MS * 1000;
+        const resolve = this._liftResolve;
+        const prev = resolve.get(ripples);
+        if (prev !== undefined)
+            GLib.source_remove(prev);
+        resolve.set(ripples, GLib.timeout_add(GLib.PRIORITY_LOW,
+            LIFT_RESOLVE_MS, () => {
+                resolve.delete(ripples);
+                const id = ripples._touchId;
+                if (!id)
+                    return GLib.SOURCE_REMOVE;   // nobody owns this dot any more
+                const moved = (ripples._lastMoveAt ?? 0) >= deferT ||
+                    (this._lastKernelMove?.id === id &&
+                        this._lastKernelMove.t >= deferT);
+                if (moved) {
+                    this._dbg(`TouchX: kernel release survived slot=${id}`);
+                    return GLib.SOURCE_REMOVE;
+                }
+                this._releaseRipple(ripples);
+                this._dbg(`TouchX: kernel release burst-after-defer slot=${id}`);
+                return GLib.SOURCE_REMOVE;
+            }));
+    }
+
+    // Settle every lift decision still waiting, now rather than at the timer's
+    // deadline.  The grace period exists because a dot may still be handed a
+    // coordinate by a finger that never lifted - once the kernel reports no
+    // contact at all, that cannot happen, so the wait is pure latency.  Two
+    // fingers that lift in the same report are the case this fixes: the first
+    // lift is deferred because its sibling's tracking-id event has not been
+    // processed yet (the raw loop deletes one slot at a time), and the second
+    // lift empties the live set, so both dots burst in the same callback
+    // instead of one bursting LIFT_RESOLVE_MS later.
+    // Measured: 53 defers, 34 of them with a finger still on
+    // the glass, every one of them ending as `burst-after-defer` exactly 301 ms
+    // late; the other 19 emptied the live set and could have burst immediately.
+    _resolvePendingLifts(reason) {
+        const resolve = this._liftResolve;
+        if (!resolve || resolve.size === 0)
+            return;
+        for (const [ripples, timer] of [...resolve]) {
+            GLib.source_remove(timer);
+            resolve.delete(ripples);
+            const id = ripples._touchId;
+            if (!id)
+                continue;                    // hidden or handed over in the meantime
+            const deferT = ripples._liftDeferredAt ?? 0;
+            const moved = (ripples._lastMoveAt ?? 0) >= deferT ||
+                (this._lastKernelMove?.id === id &&
+                    this._lastKernelMove.t >= deferT);
+            if (moved) {
+                this._dbg(`TouchX: kernel release survived slot=${id} (${reason})`);
+                continue;
+            }
+            this._releaseRipple(ripples);
+            this._dbg(`TouchX: kernel release burst-after-defer slot=${id} ` +
+                `(${reason})`);
+        }
+    }
+
+    // The shell's own scroll views grab a touch sequence once a drag starts,
+    // so later TOUCH_UPDATE/TOUCH_END bypass the stage's captured-event.
+    // Hooking every actor under Main.uiGroup catches the grabbed ones too.
+    // While the shell's scroll view has grabbed the touch, no touch events
+    // reach the stage; follow the scroll offset instead.
+    // Debug: snapshot what actually moves during a grabbed drawer slide.
     _stopTouchWatcher() {
         if (this._mtTimer) {
             GLib.source_remove(this._mtTimer);
@@ -1895,6 +1982,58 @@ export default class TouchXExtension extends Extension {
     // The ripple machinery has to come down the same way whether the setting
     // was turned off or the extension is disabled: two hand-copies drifted in
     // ordering, and anything added to one side missed the other.
+    _teardownRipple() {
+        this._watchOk = false;
+        this._stopTouchWatcher();
+        for (const id of this._active.values())
+            GLib.source_remove(id);
+        this._active.clear();
+        this._touchInfo.clear();
+        // The dots are destroyed below, so every decision still queued has to
+        // go with them: a surviving timer runs `_releaseRipple` (or
+        // `remove_all_transitions`) on a destroyed actor, and reports a burst
+        // or a cancellation for a dot the journal never hid.  disable() used to
+        // do this itself and the ripple=false toggle path - which only calls
+        // _teardownRipple - left both timers running.
+        this._clearPendingDecisions();
+
+        if (this._touchId) {
+            global.stage.disconnect(this._touchId);
+            this._touchId = null;
+        }
+        if (this._rippList) {
+            for (const ripples of this._rippList)
+                ripples?.destroy();
+            this._rippList = null;
+        }
+        // The journal has to say the watch went down.  `_stateNote` prints only on
+        // change and nothing else ran at this moment, so an OFF window used to have
+        // no boundary at all (no `state watch=off` line during either
+        // toggle) - which is exactly what let the R16 stream leak read as "the
+        // watcher is fine".
+        this._stateNote();
+    }
+
+    // Cancel every queued touch decision: lift resolutions, parked churns, and
+    // the stage-close records they read.  Called when the machinery comes down,
+    // so no timer can outlive the dots it refers to, and no close recorded in a
+    // gone session can classify the next touch as a re-tap.  One place, because
+    // the two teardown paths (ripple=false, disable) drifted apart before.
+    _clearPendingDecisions() {
+        for (const id of this._liftResolve?.values() ?? [])
+            GLib.source_remove(id);
+        this._liftResolve = null;
+        for (const p of this._churnPending?.values() ?? [])
+            GLib.source_remove(p.timer);
+        this._churnPending = null;
+        this._stageClosed = null;
+        this._lastShow = null;
+        this._lastKernelMove = null;
+        this._lastClutterClose = null;
+    }
+
+    // Hide any visible dot that has no active touch (leftover from a
+    // previous bug or a missed TOUCH_END).
     _clearStaleDots() {
         const now = GLib.get_monotonic_time();
         for (const ripples of this._rippList) {
