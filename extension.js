@@ -1,12 +1,114 @@
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Ripples from 'resource:///org/gnome/shell/ui/ripples.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import { Extension, gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const OsdWindowManager = Main.osdWindowManager;
+
+// Modded behaviour: a small dot (DOT_SCALE) follows the finger while sliding
+// or tapping.  On release the dot plays the original TouchX three-ring burst;
+// upstream played that animation at touch-begin, the follow needed the small
+// state instead.
+const DOT_SCALE = 0.35;   // size of the dot that follows the finger
+// Total travel that turns a release into a fade of the dot itself instead of the
+// three-ring burst.  Counted as the sum of every step, not start-to-end, so a
+// finger that wanders and comes back still counts as a slide.
+const SCROLL_FADE_PX = 24;
+// Length of that fade in `settings.time` units.  Shorter than the burst and
+// front-loaded (see _fadeDot), so the dot is gone before the next touch lands.
+const FADE_MS = 40;
+const TOUCH_EVENT_NAMES = {0: 'BEGIN', 1: 'UPDATE', 2: 'END', 3: 'CANCEL'};
+// Safety net: if a touch's TOUCH_END never arrives (long-press menus,
+// browser touch grabs, ...), force-hide its dot after this many ms
+// of inactivity.
+// A touch held this long without moving is treated as a long-press (menu
+// grab): its dot gets one extra WATCHDOG_MS window before being hidden,
+// because the shell may swallow its TOUCH_END until the menu closes.  The
+// release burst itself is the same for every kind of touch.
+// Length of the release burst in units of `settings.time`: ring 1 runs
+// 0 + 60, ring 2 2 + 70, ring 3 3 + 80, so ring 3 is the last to finish at
+// 83.  With time=8 that is 664 ms.  While any ring is still animating the dot
+// must not be handed to a new touch (`_showDot` kills ring 1's transitions) and
+// must not be swept (`_clearStaleDots` hides an unowned ring 1 mid-fade).
+const BURST_MS = 83;
+// Release default: quiet.  The per-event trace costs thousands of journal
+// lines per session; set true (and re-login) to get it back:
+//   journalctl --user -g 'TouchX' -b
+// Persisted raw->stage calibration so a new login does not have to
+// relearn from two touches. Delete the file to force relearning.
+// v4: every sample carries a fingerprint of the monitor layout, because
+// the same raw panel coordinate maps to different stage coordinates
+// when the arrangement or scaling changes (that mixing produced the
+// "dot lags the finger further left the more right you touch" error).
+
+// How fresh a kernel position has to be to still "own" the touch it moved
+// (see _onKernelPosition/_updateRipplePosition).  GLib monotonic time is in
+// microseconds, so every comparison below multiplies by 1000.
+// How long a deferred multi-finger release waits for evidence (a kernel
+// move proves the dot's finger is still down) before it must decide.
+// This panel re-registers a contact it never lifted: `ABS_MT_TRACKING_ID=-1`
+// for a slot, then a *new* tracking id on that same slot within ~1 s
+// (measured on this panel: hundreds of such transitions, median gap about 300 ms).  Clutter
+// follows with a TOUCH_BEGIN for the new id and never sends a TOUCH_END for the
+// old one, so the release that looked real was not a release: the finger stayed
+// down and kept sliding.  The ring painted for it fades where a finger still
+// is - the cursor read as a tap while sliding - and the real release
+// then only fires when the whole glass empties, seconds late.
+// How far a re-registered contact has to be for its release ring to be judged a
+// genuine re-tap instead of a churn (see _resolveChurn).  Inside a modal grab the
+// stage never closes the id, so distance is the only evidence left, and this is
+// where it splits on this panel: measured cycles were 0-60 px
+// for 18 of them (same finger, reported again) and >=190 px for the other 8 (new
+// tap elsewhere), with nothing between 60 and 80 px.
+// How long a dot may survive while nothing moves it.  The kernel counts
+// fingers, not dots, and this panel emits ABS_MT_SLOT only while contacts
+// overlap, so in a grabbed view (app drawer) a kernel release cannot name the
+// dot it closed.  Those leftovers used to sit in `_kernelDot`'s candidate set
+// for ~6.5 s and steal the sliding finger's coordinates (measured:
+// `kernel release deferred slot=0 others=11`, `evroute … routes=960 idmiss=71`):
+// the live dot froze and the ghost burst where it was last seen.  Note that a
+// resting finger does *not* keep its dot fed - the panel reports X/Y only when
+// the contact moves (a slot can stay live for seconds without a report) - so
+// this bound applies to a dot whose slot the kernel no longer reports.
+// How long a dot the kernel *still names* is held without movement.  This is
+// not the same question as above: the kernel says the contact is on the glass,
+// so nothing here proves it lifted and the dot must stay until the tracking-id
+// event arrives, however long the finger rests.  Bounded only so that a
+// tracking-id event the reader never saw cannot park a cursor forever.
+// Verbose logs are cheap but not free: sample them.
+// How often the calibration feed says it is still learning (see _calFeedNote):
+// one line per this many samples of a node, so a long slide cannot bury it.
+
+// Calibration sample budget.
+// A sample is skipped when the stage point and the raw point are both closer
+// to the previous sample than these - nothing new was learned.
+// ... and only accepted while the raw point has not drifted further than this.
+// Stage px; once a map is learned, samples that disagree with it by more
+// than this are era artifacts and are not fed into the fit any more.  The
+// wide 450px bound only caught the other-panel era, but a second poison
+// shape went unnoticed under it: with two fingers down the panel reports
+// one coordinate stream, so stage-B got paired with raw-A and the swap
+// landed 40-250px off the line - every such sample dragged the slope a
+// little and the map eroded (0.0622 -> 0.0585 -> 0.0317 in one test
+// session).  Clean single-contact data sits inside 40px, so the gate goes
+// there; the map itself is protected by the trust lock in _evCalFit.
+
+// Fitting and activation thresholds (see _evCalFit).  Two-point fits and
+// absolute spreads both produced wrong maps in practice: the slope window and
+// the residual test below are what keep a wrong map from driving the dot.
+// A fit whose worst residual stays inside this is exact enough to *be* the
+// panel map: months of clean use never leave worse, while a mixed pair
+// cannot hide under it (the erosion this guards: 0.0622 -> 0.0317 in one
+// session).  Once such a map is live, a later refit can only replace it by
+// claiming the same exactness, so a handful of bad pairs can no longer drag
+// the slope down a little at a time.
+
+// input_event record size on a 64-bit kernel.
+
 
 
 export default class TouchXExtension extends Extension {
@@ -22,6 +124,10 @@ export default class TouchXExtension extends Extension {
         this._oskEnabledIcon = null;
         this._oskDisabledIcon = null;
         this._rippList = null;
+        this._active = new Map();
+        this._touchInfo = new Map();
+        this._watchOk = false;
+        this._watchStreams = [];
     }
 
     _onOskBtnClicked(event){
@@ -66,7 +172,7 @@ export default class TouchXExtension extends Extension {
         this._seat = Clutter.get_default_backend().get_default_seat();
         this._restoreTouchMode = this._seat.get_touch_mode;
 
-        this._oskBtn = new PanelMenu.Button(0.0, 'touchModeBtn@touchx', true);
+        this._oskBtn = new PanelMenu.Button(0.0, 'touchModeBtn@touchxslide', true);
 
         let oskEnabledPath = this.path + "/media/osk-enabled-symbolic.svg";
         let oskDisabledPath = this.path + "/media/osk-disabled-symbolic.svg";
@@ -86,7 +192,7 @@ export default class TouchXExtension extends Extension {
         this._icon = new St.Icon({gicon: gicon, style_class : 'system-status-icon'});
 
         this._oskBtn.add_child(this._icon);
-        Main.panel.addToStatusArea('touchModeBtn@touchx', this._oskBtn);
+        Main.panel.addToStatusArea('touchModeBtn@touchxslide', this._oskBtn);
         this.oskBtnId = this._oskBtn.connect('captured-event', (actor, event) => this._onOskBtnClicked(event));
 
     }
@@ -132,51 +238,260 @@ export default class TouchXExtension extends Extension {
 
     _playAnimation(mode, widget, x, y, reanimate = true) {
 
-        let rtime = this._rtime;
-        if (widget._stage === undefined)
-            throw new Error('Touch X: Widget not added to stage for '+mode);
+        // Kernel and stream callbacks are asynchronous, so a ripple can be
+        // gone by the time they run; dropping the frame is right, throwing
+        // only prints an error from inside the callback.
+        if (!widget || widget._stage === undefined)
+            return;
 
         if (mode == 'touch') {
             const ripples = widget;
+            const fromX = ripples._x;
+            const fromY = ripples._y;
             ripples._x = x;
             ripples._y = y;
+            // Evidence for the deferred kernel release: whoever moved this
+            // dot last (kernel or stage) proves the finger is still down.
+            ripples._lastMoveAt = GLib.get_monotonic_time();
 
             ripples._stage.set_child_above_sibling(ripples._ripple1, null);
             ripples._stage.set_child_above_sibling(ripples._ripple2, ripples._ripple1);
             ripples._stage.set_child_above_sibling(ripples._ripple3, ripples._ripple2);
 
             if (reanimate) {
-                // Show three concentric ripples expanding outwards; the exact parameters were found
-                // by trial and error, so don't look for them to make perfect sense mathematically.
-                // rtime (1 to 20) allows to customize ripple duration.
-                //                                    delay     time        scale opacity => scale
-                ripples._animRipple(ripples._ripple1, 0,        60*rtime,   0.2,   1.0,      1.15);
-                ripples._animRipple(ripples._ripple2, 2*rtime,  70*rtime,   0.0,   0.7,      1.125);
-                ripples._animRipple(ripples._ripple3, 3*rtime,  80*rtime,   0.0,   0.3,      1.0);
+                // A fresh touch starts the slide budget from zero.
+                ripples._moveDist = 0;
+                this._showDot(ripples, x, y);
             } else {
-                ripples._ripple1.set_position(x, y);
-                ripples._ripple2.set_position(x, y);
-                ripples._ripple3.set_position(x, y);
+                ripples._moveDist = (ripples._moveDist ?? 0) +
+                    Math.hypot(x - fromX, y - fromY);
+                this._moveDot(ripples, x, y);
             }
         }
 
     }
 
-    _show(mode, x, y, touchId) {
+    // Place the small dot at (x, y), centred on the touch point, no growth.
+    _showDot(ripples, x, y) {
+        const r = ripples._ripple1;
+        r.remove_all_transitions();
+        // This dot is a cursor again, not a burst that is still fading.
+        ripples._burstUntil = null;
+        ripples._releasedSlot = null;
+        r.x = x;
+        r.y = y;
+        r.set_translation(-ripples._px * r.width, -ripples._py * r.height, 0.0);
+        r.opacity = 255;
+        r.scale_x = r.scale_y = DOT_SCALE;
+        r.visible = true;
+    }
+
+    // Move the small dot while the finger slides.
+    _moveDot(ripples, x, y) {
+        const r = ripples._ripple1;
+        r.x = x;
+        r.y = y;
+        r.set_translation(-ripples._px * r.width, -ripples._py * r.height, 0.0);
+    }
+
+    // On release: the original TouchX ripple burst — three concentric
+    // rings growing outwards while fading out.
+    _playReleaseAnimation(ripples) {
+        const rtime = this._rtime;
+        // Remember how long this dot is still a burst rather than a cursor.
+        // `_show` takes it as soon as the rings are done; taking it earlier
+        // cuts the fade (`_showDot` resets ring 1).
+        ripples._burstUntil = GLib.get_monotonic_time() + BURST_MS * rtime * 1000;
+        ripples._lastReleaseAt = GLib.get_monotonic_time();
+        ripples._animRipple(ripples._ripple1, 0,        60 * rtime,  0.2, 1.0, 1.15);
+        ripples._animRipple(ripples._ripple2, 2 * rtime, 70 * rtime, 0.0, 0.7, 1.125);
+        ripples._animRipple(ripples._ripple3, 3 * rtime, 80 * rtime, 0.0, 0.3, 1.0);
+    }
+
+    // Release a slid dot where it stands: the small ring fades in place instead
+    // of growing into the three-ring burst.  The dot never changes size and
+    // rings 2 and 3 stay put; the fade is shorter than the burst and
+    // front-loaded, so the dot is gone before the next touch lands.
+    _fadeDot(ripples) {
+        const r = ripples._ripple1;
+        r.remove_all_transitions();
+        ripples._burstUntil = GLib.get_monotonic_time() + FADE_MS * this._rtime * 1000;
+        ripples._lastReleaseAt = GLib.get_monotonic_time();
+        r.opacity = 255;
+        r.ease({
+            opacity: 0,
+            duration: FADE_MS * this._rtime,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+    }
+
+    // `fromKernel` marks a dot this extension opened from kernel coordinates
+    // rather than a stage TOUCH_BEGIN (see _onKernelPosition).  The calibration
+    // pairing at the bottom of this method must be skipped for such a dot: its
+    // x,y are the fit's own output, so pairing them with the raw point they came
+    // from is a tautology that would re-confirm whatever the map currently says.
+    _show(mode, x, y, touchId, fromKernel = false, kernelNode = null) {
 
         if (!this._rippList)
             return;
 
         if (mode == 'touch') {
-            for (const ripples of this._rippList) {
-                if (!ripples._touchId) {
-                    ripples._touchId = touchId;
+            // An id-less touch must not own a dot: an unowned dot is handed
+            // coordinates by the kernel route and bursts under whichever
+            // finger moves next (see _setRipple).
+            if (touchId === null || touchId === undefined) {
+                this._note(`TouchX: touch begin without an id at ${x},${y}`);
+                return;
+            }
 
-                    this._playAnimation(mode, ripples, x, y, true);
-                    return;
+            this._clearStaleDots();
+
+            // The dot that owns this id and was churned moments ago is the
+            // same finger continuing, not a new touch.  Pushing it aside hides
+            // all three actors and re-shows them once per cycle (~230 ms on
+            // this panel), which is the visible flicker: the cursor vanishes and
+            // reappears while the finger never left the glass.  Keep the dot and
+            // re-place ring 1 on it instead.
+            const now = GLib.get_monotonic_time();
+            let continuing = null, kept = '';
+            for (const ripples of this._rippList) {
+                if (ripples._touchId !== touchId)
+                    continue;
+                if (ripples._churnAt &&
+                    now - ripples._churnAt <= RECHURN_MS * 1000) {
+                    continuing = ripples;
+                    kept = 'kept (re-registered)';
+                    break;
+                }
+                // A dot the kernel opened is the same case by a different
+                // evidence: while the kernel still names this slot, a BEGIN that
+                // carries this id is the finger still on the glass, not a new
+                // touch reusing the slot number.  Pushing it aside would hide and
+                // re-show the actors one more time at the moment the stage finally
+                // stops being silent.
+                if (ripples._kernelOnly && this._liveSlotHas(touchId)) {
+                    continuing = ripples;
+                    kept = 'kept (kernel-originated)';
+                    break;
                 }
             }
-            throw new Error('Touch X: No free ripples for ' + touchId);
+            if (continuing) {
+                continuing._churnAt = null;
+                // From here the stage drives this dot, so the kernel-origin flag
+                // must not keep protecting it against a genuinely new touch.
+                continuing._kernelOnly = null;
+                continuing._kernelNode = null;
+            }
+
+            // Slot ids get reused: force-hide any dot still holding this id
+            // so two ripples never share one touchId.  This goes through
+            // _releaseRipple rather than clearing the id by hand, so the dot's
+            // watchdog and touch state go with it - and above all a lift
+            // decision that is still pending for it: that timer fires up to
+            // LIFT_RESOLVE_MS after a release, and against a dot that now
+            // belongs to a finger on the glass it bursts that finger's cursor.
+            for (let i = 0; i < this._rippList.length; i++) {
+                const ripples = this._rippList[i];
+                if (ripples._touchId !== touchId || ripples === continuing)
+                    continue;
+                // Which dot this new touch pushes aside, and whether it was
+                // still waiting on a lift decision.  Without this the journal
+                // shows a dot vanishing with no release line at all, so
+                // "two ripples for one id" cannot be traced back to the hand-
+                // over that resolved it.
+                this._dbg(`TouchX: reuse slot=${touchId} dropped dot=${i} ` +
+                    `pending=${this._liftResolve?.has(ripples) ? 'yes' : 'no'}`);
+                this._releaseRipple(ripples, false);
+            }
+
+            // A free dot whose burst is still animating is not free: handing it
+            // to a new finger re-shows ring 1 at the new position while rings 2
+            // and 3 keep fading where the released finger was, and the fade dies
+            // mid-flight.  Prefer a dot whose burst is over; only when every
+            // unowned dot is bursting take one, the one closest to finishing.
+            let picked = -1, soonest = 0;
+            for (let i = 0; i < this._rippList.length; i++) {
+                const ripples = this._rippList[i];
+                if (ripples._touchId)
+                    continue;
+                const until = ripples._burstUntil ?? 0;
+                if (until <= now) {
+                    picked = i;
+                    break;
+                }
+                if (picked < 0 || until < soonest) {
+                    picked = i;
+                    soonest = until;
+                }
+            }
+            // The continuing dot wins over the search: it is the finger this
+            // id belongs to, not a spare.
+            const pick = continuing ? this._rippList.indexOf(continuing) : picked;
+            if (pick >= 0) {
+                const ripples = this._rippList[pick];
+                ripples._touchId = touchId;
+                // B42-a: who opened this dot.  A kernel-originated dot keeps the
+                // mark until the stage claims the same contact (see the
+                // `kept (kernel-originated)` branch above), so a BEGIN that lands
+                // while the kernel still names the slot cannot take it away.
+                ripples._kernelOnly = fromKernel;
+                // Which node opened this dot.  `slot` numbers are per node, so a
+                // later stage close has to be able to tell whose contact this slot
+                // still names (see _hideRipple).
+                ripples._kernelNode = fromKernel ? kernelNode : null;
+                // The burst we did not wait out, if any: this is the only line
+                // that says a fade was cut, so it has to be visible in the log.
+                // Measured against the dot we actually took, not against the
+                // candidate the search last looked at.
+                const cut = Math.max(0,
+                    Math.round(((ripples._burstUntil ?? 0) - now) / 1000));
+                this._dbg(`TouchX: show slot=${touchId} ripple=${pick} ${x},${y}` +
+                    (continuing ? ` ${kept}` : '') +
+                    (fromKernel ? ' (kernel-only)' : '') +
+                    (cut ? ` burst-cut left=${cut}ms` : ''));
+                this._playAnimation(mode, ripples, x, y, true);
+                // Ground truth for the map comes from the stage.  A kernel-only
+                // dot's coordinates were derived from raw through the fit, so
+                // neither _lastShow nor a cal sample may be set from it: the late
+                // pairing in _onKernelPosition would feed the fit its own output.
+                if (!fromKernel)
+                    this._lastShow = { x, y, t: GLib.get_monotonic_time() };
+                this._touchInfo.set(touchId, {
+                    t0: GLib.get_monotonic_time(), x0: x, y0: y, moved: false,
+                });
+                this._armWatchdog(touchId);
+                if (fromKernel)
+                    return;
+                // Calibration: pair stage coords with the kernel's raw
+                // position so we can later map raw -> stage.
+                // Freshest, not yet used, and inside the pairing window: an
+                // already paired position could otherwise be sampled against
+                // several different stage points.  One scan, like `_calFeed`:
+                // copying and sorting every contact's position per BEGIN bought
+                // nothing, because only the newest one is ever used.
+                let kp = null;
+                for (const q of this._kernelPos?.values() ?? [])
+                    if (!q.paired && q.x !== undefined && q.y !== undefined &&
+                        q.t !== undefined && now - q.t < KERNEL_FRESH_MS * 1000 &&
+                        (!kp || q.t > kp.t))
+                        kp = q;
+                if (kp && this._calAgree(kp.node, x, y, kp.x, kp.y) &&
+                    (this._calPts ?? []).filter(q =>
+                    q.node === kp.node &&
+                    q.sig === this._layoutSig()).length < CAL_PER_NODE) {
+                    kp.paired = true;
+                    this._calPts.push({
+                        node: kp.node, x, y, rx: kp.x, ry: kp.y,
+                        sig: this._layoutSig(),
+                    });
+                    this._dbg(`TouchX: cal node=${kp.node} stage=${x},${y} raw=${kp.x},${kp.y}`);
+                    this._evCalFit(kp.node);
+                    this._persistCalSoon();
+                    this._calProgress(kp.node);
+                }
+                return;
+            }
+            this._note(`TouchX: no free ripple for touch ${touchId}`);
         }
     }
 
@@ -185,35 +500,161 @@ export default class TouchXExtension extends Extension {
         if (!this._rippList)
             return;
 
-        /*console.log(`update: ${touchId}`);*/
+        // Ground truth: every stage update is a calibration sample
+        // (this bootstraps calibration during normal use).
+        if (this._watchOk)
+            this._calFeed(x, y);
 
-        for (const ripples of this._rippList) {
-            if (ripples._touchId === touchId) {
-                this._playAnimation('touch', ripples, x, y , false);
-                return;
-            }
-        }
-        throw new Error('Touch X: No ripples for ' + touchId);
-    }
-
-    _hideRipple(touchId) {
-
-        if (!this._rippList)
+        // The kernel owns a touch only while it actually moved it
+        // (same touch within 120 ms); otherwise the stage drives.
+        const lk = this._lastKernelMove;
+        if (this._watchOk && lk && lk.id === touchId &&
+            GLib.get_monotonic_time() - lk.t < KERNEL_FRESH_MS * 1000)
             return;
 
         for (const ripples of this._rippList) {
             if (ripples._touchId === touchId) {
-                ripples._touchId = null;
-                /* let the ripples fade out
-                ripples._ripple1.opacity = 0;
-                ripples._ripple2.opacity = 0;
-                ripples._ripple3.opacity = 0;*/
+                this._dbg(`TouchX: update slot=${touchId} ${x},${y}`);
+                this._playAnimation('touch', ripples, x, y , false);
+                const info = this._touchInfo.get(touchId);
+                if (info && !info.moved &&
+                    (Math.abs(x - info.x0) > 10 || Math.abs(y - info.y0) > 10))
+                    info.moved = true;
+                this._armWatchdog(touchId); // reset the inactivity timer
                 return;
             }
         }
-        throw new Error('Touch X: No ripples for '+touchId);
+        this._dbg(`TouchX: update missed slot=${touchId}`);
     }
 
+    // Give a ripple up: stop its watchdog, drop its touch state and play the
+    // release burst.  Both the stage END path and the kernel release path go
+    // through here so neither can leave a timer or a stale entry behind.
+    _releaseRipple(ripples, burst = true) {
+        this._lastShow = null;
+        // A finger that slid far enough leaves its dot behind as a fade instead
+        // of a burst; the total travel is what counts, not start-to-end.
+        const scrolled = (ripples._moveDist ?? 0) >= SCROLL_FADE_PX;
+        // The dot is gone: a lift decision still pending for it must not fire
+        // against a ripple that may have been handed to another contact.
+        const pending = this._liftResolve?.get(ripples);
+        if (pending !== undefined) {
+            GLib.source_remove(pending);
+            this._liftResolve.delete(ripples);
+        }
+        const slot = ripples._touchId;
+        this._disarmWatchdog(slot);
+        this._touchInfo.delete(slot);
+        ripples._touchId = null;
+        ripples._liftDeferredAt = null;
+        ripples._liftResolveUntil = null;
+        ripples._churnAt = null;
+        ripples._kernelNode = null;
+        // Which kind of dot this burst belongs to: a kernel-originated one lives in
+        // a view whose stage will never send a close for it, so a churn against it
+        // has to be judged by distance (see _deferChurn / _resolveChurn).  Read
+        // before the mark itself is cleared, and paired with `_releasedSlot`, which
+        // only exists for a burst.
+        ripples._releasedKernel = ripples._kernelOnly === true;
+        ripples._kernelOnly = null;
+        // Which contact this ring belongs to: if the kernel re-registers that
+        // slot before the fade finishes, the finger never left and the ring was
+        // painted by a churn (see _churnRelease).
+        ripples._releasedSlot = burst && !scrolled ? slot : null;
+        if (burst && scrolled) {
+            this._fadeDot(ripples);
+            return;
+        }
+        if (burst) {
+            this._playReleaseAnimation(ripples);
+            return;
+        }
+        // Not a lift: nobody has driven this dot for DOT_IDLE_MS while the
+        // kernel still reports fingers, so its contact was closed without being
+        // named and the finger is somewhere else.  Bursting it paints the
+        // release ring at a position no finger ever touched, seconds after the
+        // fact - hide the actors and leave the burst to real releases.
+        for (const r of [ripples._ripple1, ripples._ripple2, ripples._ripple3]) {
+            r.remove_all_transitions();
+            r.visible = false;
+        }
+    }
+
+    _hideRipple(touchId, burst = true) {
+
+        if (!this._rippList)
+            return;
+
+        // A hide without an id cannot name a dot.  It used to reach here as
+        // `undefined`, from the watchdog of a pooled dot that never had an id,
+        // and matched that dot; those keys are gone now (see _setRipple), so
+        // this only says loudly if a caller ever forgets the id again.
+        if (touchId === null || touchId === undefined) {
+            this._note('TouchX: hide without a touch id');
+            return;
+        }
+
+        for (const ripples of this._rippList) {
+            if (ripples._touchId === touchId) {
+                // A dot the kernel opened can be closed here by a TOUCH_END that
+                // belongs to a *different* contact: slot numbers are reused, and this
+                // panel lifts contacts Clutter never opened a dot for.  If the kernel
+                // still names that contact, the finger is on the glass and bursting
+                // the dot removes the cursor underneath it (every hide found the
+                // the slot still live).  The node is part of the question - two nodes
+                // for one controller share slot numbers (see _churnRelease).
+                if (ripples._kernelOnly) {
+                    const down = ripples._kernelNode
+                        ? (this._liveSlots?.has(
+                            this._slotKey(ripples._kernelNode, touchId)) ?? false)
+                        : this._liveSlotHas(touchId);
+                    this._dbg(`TouchX: hide slot=${touchId} on a kernel-driven ` +
+                        `dot=${this._rippList.indexOf(ripples)} ` +
+                        `node=${ripples._kernelNode ?? '?'} slot live=${down ? 'yes' : 'no'}`);
+                    if (down) {
+                        this._dbg(`TouchX: hide slot=${touchId} ignored, slot live=yes ` +
+                            `(the kernel still names this contact - it goes on its own ` +
+                            `tracking-id event, or the watchdog's hold)`);
+                        return;
+                    }
+                }
+                this._dbg(`TouchX: hide slot=${touchId}${burst ? '' : ' (silent)'}`);
+                this._releaseRipple(ripples, burst);
+                // Marks "the stage just closed a contact": a kernel release
+                // right after this is ambiguous, see _onKernelRelease.  A
+                // silent hide is not a stage close - it is a leftover the
+                // watchdog cleaned up, and must not make the next release look
+                // ambiguous.
+                if (burst) {
+                    this._lastClutterClose = {
+                        t: GLib.get_monotonic_time(), touchId,
+                    };
+                }
+                return;
+            }
+        }
+        // TOUCH_END for an already-hidden touch: ignore instead of throwing.
+        this._lastShow = null;
+        this._disarmWatchdog(touchId);
+        this._touchInfo.delete(touchId);
+    }
+
+    // Record that the stage closed this id.  Called from the captured-event
+    // handler for every TOUCH_END/TOUCH_CANCEL, whether or not a dot still
+    // owns the id: the kernel-first release path gives the dot up before
+    // Clutter's TOUCH_END arrives, so `_lastClutterClose` - written only by a
+    // `_hideRipple` that found a dot - never sees that close.  The churn guard
+    // needs the close itself, not the dot that happened to hold it (see
+    // _churnRelease).  Per id, not just the last close: two fingers closing in
+    // the same report must each be remembered, and the id is the question
+    // `_churnRelease` asks.
+    _noteStageClose(touchId) {
+        const closed = this._stageClosed;
+        closed.set(String(touchId), GLib.get_monotonic_time());
+    }
+
+    // Journal log of every touch event.  The flag is checked here, so
+    // no call site can produce output while DEBUG_LOG is false.
     _styleRipple(){
 
         if (!this._rippList)
@@ -246,6 +687,17 @@ export default class TouchXExtension extends Extension {
                 this._rippList = [];
                 for (let i=0; i<12; i++) {
                     const ripples = new Ripples.Ripples(0.5, 0.5, 'touch-x-ripples');
+                    // The shell's Ripples class has no owner field, so an unused
+                    // pooled dot starts with _touchId undefined.  Every "is this
+                    // dot owned?" test below says `!== null`, which undefined
+                    // passes: _kernelDot took it as a candidate, its _x/_y being
+                    // undefined made every distance NaN so the comparison was
+                    // always false and the first free dot won, and _hideRipple
+                    // (undefined) - the watchdog's key for exactly such a dot -
+                    // burst it.  A free dot now says so explicitly.
+                    ripples._touchId = null;
+                    ripples._x = 0;
+                    ripples._y = 0;
                     ripples.addTo(Main.uiGroup);
                     this._rippList.push(ripples);
                 }
@@ -258,34 +710,37 @@ export default class TouchXExtension extends Extension {
                     let [x, y] = event.get_coords();
                     let touchId = event.get_event_sequence().get_slot().toString();
 
+                    const t = event.type();
+                    if (t === Clutter.EventType.MOTION)
+                        this._dbg(`TouchX: motion ${x},${y}`);
+                    else
+                        this._dbg(`TouchX: ${TOUCH_EVENT_NAMES[t] ?? 'ev' + t} ` +
+                            `slot=${touchId} ${x},${y}`);
 
                     if (event.type() == Clutter.EventType.TOUCH_BEGIN) {
                         this._show('touch', x, y, touchId);
                     } else if (event.type() == Clutter.EventType.TOUCH_UPDATE) {
                         this._updateRipplePosition(x, y, touchId);
-                    } else if (event.type() == Clutter.EventType.TOUCH_END) {
-                        this._hideRipple(touchId);
-                    } else if (event.type() == Clutter.EventType.TOUCH_CANCEL) {
+                    } else if (event.type() == Clutter.EventType.TOUCH_END ||
+                               event.type() == Clutter.EventType.TOUCH_CANCEL) {
+                        // The close is a fact in its own right: it arrives even
+                        // when the kernel already gave the dot up, and that is
+                        // the only thing that tells a quick re-tap apart from a
+                        // re-registration (see _noteStageClose / _churnRelease).
+                        this._noteStageClose(touchId);
                         this._hideRipple(touchId);
                     }
 
                     return Clutter.EVENT_PROPAGATE;
                 });
+
             }
+
+            this._watchOk = this._startTouchWatcher();
 
         }
         else {
-            if (this._rippList) {
-                for (const ripples of this._rippList) {
-                    ripples?.destroy();
-                }
-                this._rippList = null;
-            }
-
-            if (this._touchId){
-                global.stage.disconnect(this._touchId);
-                this._touchId = null;
-            }
+            this._teardownRipple();
         }
 
     }
@@ -293,31 +748,40 @@ export default class TouchXExtension extends Extension {
     enable(){
 
         this._settings = this.getSettings();
-        this._settings.connect(`changed::ripple`, () => this._setRipple());
-        [`changed::radius`, `changed::bgcolor`, `changed::time`].forEach(event => {
-            this._settings.connect(event, () => this._styleRipple());
-        });
-        this._settings.connect(`changed::oskbtn`, () => this._setOsk());
+        // Keep the ids: without a disconnect in disable() every enable cycle
+        // added another handler, so _setRipple (and _startTouchWatcher) ran
+        // again for one setting change.
+        this._signalIds = [
+            [this._settings, this._settings.connect(`changed::ripple`,
+                () => this._setRipple())],
+            [this._settings, this._settings.connect(`changed::radius`,
+                () => this._styleRipple())],
+            [this._settings, this._settings.connect(`changed::bgcolor`,
+                () => this._styleRipple())],
+            [this._settings, this._settings.connect(`changed::time`,
+                () => this._styleRipple())],
+            [this._settings, this._settings.connect(`changed::oskbtn`,
+                () => this._setOsk())],
+            // A new arrangement invalidates both the cached fingerprint and
+            // any map fitted under the old one.
+            [Main.layoutManager, Main.layoutManager.connect('monitors-changed',
+                () => { this._sig = null; })],
+        ];
 
         this._setRipple();
         this._setOsk();
+        // Report what the session actually got: watch state, learned maps,
+        // sample count.  This line is also proof that a new build really
+        // loaded after a re-login.
+        this._stateNote();
+        this._evRouteNote();
 
     }
 
 
     disable() {
 
-        if (this._touchId){
-            global.stage.disconnect(this._touchId);
-            this._touchId = null;
-        }
-
-        if (this._rippList) {
-            for (const ripples of this._rippList) {
-                ripples?.destroy();
-            }
-            this._rippList = null;
-        }
+        this._teardownRipple();
 
         /* this._removePanelOSK():
         * - disconnect oskBtn, set oskBtnId null
@@ -327,6 +791,18 @@ export default class TouchXExtension extends Extension {
         * - set this._oskEnabledIcon, this._oskDisabledIcon to null
         */
         this._removePanelOSK();
+
+        for (const [obj, id] of this._signalIds ?? []) {
+            try { obj.disconnect(id); } catch (e) { /* ignore */ }
+        }
+        this._signalIds = null;
+        this._sig = null;
+
+        // The dots, the watchdog and every queued decision go away inside
+        // _teardownRipple(): a deferred release must not burst into a disabled
+        // session, and a deferred ring must not be kept or cancelled by a timer
+        // that outlives it.  Same path as the ripple=false toggle, so the two
+        // end in the same state.
 
         this._settings = null;
         this._rtime = null;
