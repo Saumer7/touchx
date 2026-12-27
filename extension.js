@@ -49,6 +49,7 @@ const CALFILE = GLib.get_user_data_dir() + '/touchxslide-cal.json';
 // How fresh a kernel position has to be to still "own" the touch it moved
 // (see _onKernelPosition/_updateRipplePosition).  GLib monotonic time is in
 // microseconds, so every comparison below multiplies by 1000.
+const KERNEL_FRESH_MS = 120;
 // How long a deferred multi-finger release waits for evidence (a kernel
 // move proves the dot's finger is still down) before it must decide.
 // This panel re-registers a contact it never lifted: `ABS_MT_TRACKING_ID=-1`
@@ -91,6 +92,8 @@ const CAL_MAX = 240;           // total samples kept (newest win)
 const CAL_PER_NODE = 40;       // per node and per layout
 const CAL_STALE_KEEP = 40;     // per node, for layouts no longer active
 const CAL_SAVE_MS = 5000;      // coalesce calibration writes
+const RESCAN_MS = 15000;       // node re-scan and re-fit period
+const READ_RETRY_MS = 250;     // backoff after a short/empty read
 // A sample is skipped when the stage point and the raw point are both closer
 // to the previous sample than these - nothing new was learned.
 const CAL_FEED_MIN_PX = 80;    // stage pixels
@@ -128,6 +131,7 @@ const FIT_SLOPE_MAX = 0.2;
 const FIT_TRUST_PX = 40;
 
 // input_event record size on a 64-bit kernel.
+const EV_RECORD_BYTES = 24;
 
 
 
@@ -675,6 +679,564 @@ export default class TouchXExtension extends Extension {
 
     // Journal log of every touch event.  The flag is checked here, so
     // no call site can produce output while DEBUG_LOG is false.
+    _startTouchWatcher() {
+        // Re-entrant on purpose: a second call (accumulated setting handler,
+        // toggle while still on) used to reset _watchStreams without closing
+        // the old streams, leaking fds and running parallel readers.
+        if (this._watchStreams?.length)
+            this._stopTouchWatcher();
+        this._nodeSlot = new Map();
+        this._kernelPos = new Map();
+        this._evSlots = new Map();
+        this._evRoutes = 0;
+        this._evRouteIdMiss = 0;
+        this._evRouteDrop = 0;
+        this._evRouteKey = null;
+        this._kernelFingers = 0;
+        // Kernel contacts that are on the glass right now, as `node|slot`.
+        this._liveSlots = new Set();
+        // When each `node|slot` last reported TRACKING_ID=-1, so a new id on
+        // that slot can be recognised as a re-registration (see RECHURN_MS).
+        this._slotLiftAt = new Map();
+        // The last calibration sample the feed accepted, for the "nothing new
+        // was learned" test in _calFeed.  Per watch: see _stopTouchWatcher.
+        this._lastFeed = null;
+        this._calFeedBucket ??= new Map();
+        // The queued touch decisions, created here so the teardown paths cannot
+        // leave a half-built map.  `??=` on purpose: a re-entrant watcher start
+        // (the same setting handled twice) must not orphan a park that still has
+        // rings on screen - a queued decision is cancelled only by
+        // _clearPendingDecisions().
+        this._liftResolve ??= new Map();
+        this._churnPending ??= new Map();
+        this._stageClosed ??= new Map();
+        // The freshness stamps belong to the watch that just ended.
+        this._lastShow = null;
+        this._lastKernelMove = null;
+        this._lastClutterClose = null;
+        // Set on the first ABS_MT_TRACKING_ID we see: whether this kernel
+        // names contacts at all, which is how _watchdogTick decides between a
+        // quiet retire and a release burst.  Re-learned per watcher.
+        this._slotAware = false;
+        this._mtNodes = new Set();
+        this._evPosCount = 0;
+        this._calPts = [];
+        this._evCalByNode = new Map();
+        try {
+            const [ok, data] = GLib.file_get_contents(CALFILE);
+            if (ok && data) {
+                const str = typeof data === 'string'
+                    ? data : new TextDecoder().decode(data);
+                const o = JSON.parse(str);
+                if (o && o.v === 4 && Array.isArray(o.samples))
+                    this._calPts = o.samples.slice(-CAL_MAX);
+            }
+        } catch (e) { /* no saved calibration */ }
+        this._evCalFitAll();
+        if (DEBUG_LOG && this._evCalByNode.size)
+            this._note(`TouchX: evcal loaded (persisted) nodes=${this._evCalByNode.size}`);
+        this._watchStreams = [];
+        this._watchedPaths = new Set();
+        this._mtScan();
+        this._mtTimer = GLib.timeout_add(GLib.PRIORITY_LOW, RESCAN_MS, () => {
+            this._sig = null;
+            this._mtScan();
+            // The panel may have appeared since login: watching state
+            // must follow the rescan, not only the first attempt.
+            const ok = this._watchedPaths.size > 0;
+            if (!this._watchOk && ok)
+                this._note(`TouchX: watching recovered nodes=${ok}`);
+            this._watchOk = ok;
+            // Maps carry the layout they were fitted under: an old-layout
+            // map is dropped inside _evCalFit, while a map for the current
+            // layout survives even a failing refit, so the drawer dot no
+            // longer blinks off at every rescan.
+            this._pruneCal();
+            this._evCalFitAll();
+            this._stateNote();
+            this._evRouteNote();
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._dbg(`TouchX: watching mt nodes, opened ${this._watchedPaths.size}`);
+        return this._watchedPaths.size > 0;
+    }
+
+    // List /dev/input paths for devices whose EV_ABS capabilities include
+    // ABS_MT_POSITION_X(53), Y(54) and TRACKING_ID(57).
+    _mtNodesFromSysfs() {
+        const paths = [];
+        let inputs = 0, mt = 0;
+        try {
+            const dir = Gio.File.new_for_path('/sys/class/input');
+            for (const info of dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null)) {
+                const name = info.get_name();
+                if (!/^input\d+$/.test(name))
+                    continue;
+                inputs++;
+                const inDir = dir.get_child(name);
+                let text = '';
+                try {
+                    const cap = inDir.get_child('capabilities/abs');
+                    const ist = cap.read(null);
+                    const b = ist.read_bytes(256, null);
+                    if (b)
+                        text = new TextDecoder().decode(b.toArray(0, b.get_size())).trim();
+                } catch (e) { /* no abs caps */ }
+                if (!text)
+                    continue;
+                try {
+                    const m = BigInt(`0x${text}`);
+                    const has = b => ((m >> BigInt(b)) & 1n) === 1n;
+                    if (!has(53) || !has(54) || !has(57))
+                        continue;
+                } catch (e) {
+                    continue;
+                }
+                mt++;
+                for (const kid of inDir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null)) {
+                    const kn = kid.get_name();
+                    if (/^event\d+$/.test(kn))
+                        paths.push(`/dev/input/${kn}`);
+                }
+            }
+        } catch (e) {
+            this._dbg(`TouchX: sysfs enumerate failed ${e}`);
+        }
+        this._dbg(`TouchX: sysfs scan inputs=${inputs} mt=${mt} nodes=${paths.join(',')}`);
+        return paths;
+    }
+
+    _mtScan() {
+        for (const path of this._mtNodesFromSysfs()) {
+            if (this._watchedPaths.has(path))
+                continue;
+            try {
+                const f = Gio.File.new_for_path(path);
+                const ist = f.read(null);
+                let s;
+                try {
+                    s = new Gio.DataInputStream(ist);
+                } catch (e) {
+                    s = new Gio.DataInputStream({ base_stream: ist });
+                }
+                this._watchStreams.push([path, s, new Gio.Cancellable()]);
+                this._watchedPaths.add(path);
+                this._readChunk(path, s, this._watchStreams.at(-1)[2]);
+                this._dbg(`TouchX: watching ${path}`);
+            } catch (e) {
+                if (!this._openErrLogged) {
+                    this._openErrLogged = true;
+                    this._note(`TouchX: open fail ${path}: ${String(e).split('\n')[0]}`);
+                }
+            }
+        }
+    }
+
+    // Forget and close the stream of one node.  Used when the read fails: the
+    // path is dropped from `_watchedPaths` so a rescan may open it again, but the
+    // old stream must not stay in `_watchStreams` behind that second open.
+    _dropStream(node) {
+        const i = (this._watchStreams ?? []).findIndex(([p]) => p === node);
+        if (i < 0)
+            return false;
+        const [, stream, cancellable] = this._watchStreams[i];
+        this._watchStreams.splice(i, 1);
+        // Cancel first: a read that is still in flight makes close() return
+        // G_IO_ERROR_PENDING, and the exception used to be swallowed - the fd stayed
+        // open and the read chain kept going.
+        try { cancellable?.cancel(); } catch (e) { /* ignore */ }
+        try { stream.close(null); } catch (e) { /* ignore */ }
+        return true;
+    }
+
+    // The read runs at HIGH, not DEFAULT_IDLE: an io source at idle priority is
+    // only dispatched when nothing of higher priority is pending, and a drawer
+    // animation keeps something pending every frame, so the kernel stream was
+    // drained in ~0.5 s batches - `evpos` matched against a wall-clock evdev tap
+    // lagged by median 543 ms / max 957 ms, which is both the dot jumping in one
+    // step ("looks frozen") and the release burst landing a beat after the finger
+    // lifts.  High-priority io sources are dispatched before the animation work.
+    // Timeout priority is a different question and is *not* the same hazard: the
+    // LOW timeouts in this file (_mtTimer, _liftResolve, _churnPending) do fire
+    // during animations - measured: every defer answered within
+    // 302.1 ms of a 300 ms deadline, and the 15 s rescan at 15.000 s +-0.05 in
+    // sessions that were sliding drawers the whole time.
+    _readChunk(node, stream, cancellable) {
+        stream.read_bytes_async(EV_RECORD_BYTES * 64, GLib.PRIORITY_HIGH,
+            cancellable ?? null, (src, res) => {
+            // A watch that has been stopped must stop reading.  close() can be
+            // refused while this callback is in flight (G_IO_ERROR_PENDING), so the
+            // guard here is what actually ends the chain: without it the ripple=false
+            // path kept parsing kernel events off a stream it had already given up
+            // (one OFF window parsed hundreds of raw lines, and the health line
+            // afterwards reported the drops those coordinates caused).
+            if (!this._watchedPaths?.has(node))
+                return;
+            // And it must be *this* stream that is still registered.  A cancelled
+            // read of a closed watch completes whenever data next arrives on that
+            // path - which can be well after a re-entrant start has opened a new
+            // stream for it (a double enable left the stale read of
+            // the closed stream answered later, and its error path dropped the
+            // live stream: kernel drive dead until the rescan re-opened it at
+            // later).  A callback whose stream is no longer ours has nothing to
+            // say about the current watch.
+            if ((this._watchStreams ?? []).find(([p]) => p === node)?.[1] !== stream)
+                return;
+            let bytes = null;
+            try {
+                bytes = src.read_bytes_finish(res);
+            } catch (e) {
+                // Our own teardown raises G_IO_ERROR_CANCELLED on a read it cancelled.
+                // That is not a broken device, and dropping the stream for it would
+                // drop the watch that is running right now.
+                if (e?.domain === Gio.IOErrorDomain &&
+                    e?.code === Gio.IOErrorEnum.CANCELLED) {
+                    this._dbg(`TouchX: cancelled read on ${node} (watch replaced)`);
+                    return;
+                }
+                this._note(`TouchX: node error ${node}: ${String(e).split('\n')[0]}`);
+                this._watchedPaths.delete(node);
+                this._readRetries?.delete(node);
+                // The stream object survives the error.  Without dropping it the
+                // next rescan opens the same path a second time while the first
+                // fd is still held (a node error followed by the next rescan opening
+                // the same path again and a second
+                // first event from it), so every failing node leaked a
+                // stream for the rest of the session.
+                this._dropStream(node);
+                return;
+            }
+            if (bytes) {
+                const count = bytes.get_size();
+                if (count > 0) {
+                    if (!this._seenNodes) this._seenNodes = new Set();
+                    if (!this._seenNodes.has(node)) {
+                        this._seenNodes.add(node);
+                        this._dbg(`TouchX: first event from ${node}`);
+                    }
+                    const u8 = bytes.toArray(0, count);
+                    this._parseEvents(node, u8, count);
+                }
+                this._readChunk(node, stream, cancellable);
+            } else {
+                // A short read must not end the watch: retry in a moment.
+                this._dbg(`TouchX: no bytes from ${node}, retrying`);
+                this._scheduleRead(node, stream, cancellable);
+            }
+        });
+    }
+
+    // A retry must not outlive its watch: without the source handle, turning
+    // ripples off (or disabling) left a timer that fired a read on a closed
+    // stream - one 'node error' per stopped watch.  One pending retry per node.
+    _scheduleRead(node, stream, cancellable) {
+        if (!this._readRetries)
+            this._readRetries = new Map();
+        const prev = this._readRetries.get(node);
+        if (prev !== undefined)
+            GLib.source_remove(prev);
+        // PRIORITY_DEFAULT, not LOW: this timer belongs to the same read path as
+        // _readChunk, so it should be dispatched with it.  The reason is ordering
+        // only - a LOW timeout does fire while a drawer animation is running
+        // (see the note above), so nothing here is waiting out starvation.
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, READ_RETRY_MS, () => {
+            this._readRetries?.delete(node);
+            if (this._watchedPaths?.has(node))
+                this._readChunk(node, stream, cancellable);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._readRetries.set(node, id);
+    }
+
+    // The key for a kernel contact.  Slot numbers are per node, and this panel
+    // exposes two nodes for the same controller, so the node is part of the key
+    // everywhere a contact is identified (see _churnRelease for what happens when
+    // it is not).
+    _slotKey(node, slot) {
+        return node + '|' + slot;
+    }
+
+    _parseEvents(node, data, count) {
+        // `data` is the Uint8Array from read_bytes' toArray(): its own buffer,
+        // byteOffset 0, so the 24-byte records map straight onto it.
+        const dv = new DataView(data.buffer ?? data, data.byteOffset ?? 0, count);
+        for (let i = 0; i + EV_RECORD_BYTES <= count; i += EV_RECORD_BYTES) {
+            const type = dv.getUint16(i + 16, true);
+            const code = dv.getUint16(i + 18, true);
+            const value = dv.getInt32(i + 20, true);
+
+            // Only devices that actually speak the MT protocol count;
+            // mice/joysticks also emit EV_ABS and would pollute positions.
+            if (type === 0x03 && code === 0x39)
+                this._mtNodes.add(node);
+            if (!this._mtNodes.has(node))
+                continue;
+
+            if (DEBUG_LOG && type === 0x03 && (code === 0x39 || code === 0x35 || code === 0x36 || code === 0x2f))
+                this._dbg(`TouchX: raw ${node} code=${code} value=${value}`);
+
+            if (type === 0x03) {                      // EV_ABS
+                // ABS_MT_SLOT is 0x2f.  Comparing 0x2d here - and in the raw
+                // trace filter above, which is why the bug was invisible to
+                // the log - left _nodeSlot never written, so every contact
+                // shared one 'node|0' record and each report mixed the two
+                // fingers: the second contact's X was routed against the
+                // first contact's Y (a point on neither finger), then its own
+                // Y corrected it, so every dot jumped once per 40 ms report -
+                // the jitter symptom.  Measured on the panel itself: sysfs
+                // capabilities/abs declares bit 47 (0x260800000000003), a 40 s
+                // live capture read 1738 SLOT events with values 0/1/2, and
+                // code 45 exactly zero.
+                if (code === 0x2f) {                  // ABS_MT_SLOT
+                    if (!this._nodeSlot) this._nodeSlot = new Map();
+                    this._nodeSlot.set(node, value);
+                    const seen = this._evSlots;
+                    if (!seen.has(node))
+                        seen.set(node, new Set());
+                    seen.get(node).add(value);      // health line, see _evRouteNote
+                } else if (code === 0x39) {           // ABS_MT_TRACKING_ID
+                    const sl = this._nodeSlot?.get(node) ?? 0;
+                    const down = value >= 0;
+                    const key = this._slotKey(node, sl);
+                    const liftAt = this._slotLiftAt?.get(key);
+                    const now = GLib.get_monotonic_time();
+                    if (down) {
+                        this._liveSlots.add(key);
+                        // A tracking id on a slot this node lifted moments ago
+                        // is a re-registration, not a new finger (RECHURN_MS).
+                        // The lift stamp is handed to the churn as-is: the rings
+                        // parked by B43-b are measured against the point *this*
+                        // node|slot lifted from.  It is read before being
+                        // consumed, so the re-registering key always carries its
+                        // own reference (a wrong answer came from a park with
+                        // no stamp at all, falling back to the pooled dot).
+                        if (liftAt !== undefined &&
+                            now - liftAt.t <= RECHURN_MS * 1000)
+                            this._churnRelease(sl, liftAt);
+                        this._slotLiftAt?.delete(key);
+                    } else {
+                        this._liveSlots.delete(key);
+                        // Remember where the contact was when it lifted.  The
+                        // parked rings of B43-a are judged against *this* point,
+                        // not against whichever faded dot the pool happens to
+                        // list first: in a rapid sequence several dots carry this
+                        // id at once (a burst lasts `BURST_MS * settings.time`)
+                        // and the first one is the oldest fade from the start of
+                        // the run.  Measured: parked churns answered "moved
+                        // 121-480px" while the contact itself had moved <=30px,
+                        // so the trail of rings along the finger survived.
+                        const q = this._kernelPos.get(key);
+                        this._kernelPos.delete(key);
+                        // This panel repeats every report inside one read batch, so
+                        // several TRACKING_ID=-1 records arrive for the same slot with
+                        // no position record in between (`code=57 value=-1`
+                        // for slot 2 six times in 1 ms).  The first record deletes the
+                        // position, so the rest would stamp undefined and drop the
+                        // parked churn to the nearest-ring fallback - a 53 px move was
+                        // judged "moved 567px" (reproduced offline: 2071 px).  Inside
+                        // the RECHURN window a stamp that already has coordinates is
+                        // kept and only its timestamp moves.
+                        const prev = this._slotLiftAt.get(key);
+                        if (q?.x === undefined && q?.y === undefined &&
+                            prev?.x !== undefined && prev?.y !== undefined &&
+                            now - prev.t <= RECHURN_MS * 1000) {
+                            prev.t = now;
+                        } else {
+                            this._slotLiftAt.set(key, {
+                                t: now, node, x: q?.x, y: q?.y,
+                            });
+                        }
+                    }
+                    // Set size, not a +/- counter: a batched read that misses a
+                    // tracking-id event used to leave a phantom finger down
+                    // forever, and that phantom kept stale dots alive and made
+                    // every release look ambiguous (`others=10` while one
+                    // contact was live).
+                    this._kernelFingers = this._liveSlots.size;
+                    // The kernel does name contacts on this node: worth
+                    // remembering, because it decides how a dot the watchdog
+                    // finds parked is retired (see _watchdogTick).
+                    this._slotAware = true;
+                    if (!down)
+                        this._onKernelRelease(node, sl);
+                } else if (code === 0x35) {           // ABS_MT_POSITION_X
+                    const sl = this._nodeSlot?.get(node) ?? 0;
+                    const q = this._kPos(node, sl);
+                    q.x = value;
+                    q.t = GLib.get_monotonic_time();
+                    this._onKernelPosition(node, sl);
+                } else if (code === 0x36) {           // ABS_MT_POSITION_Y
+                    const sl = this._nodeSlot?.get(node) ?? 0;
+                    const q = this._kPos(node, sl);
+                    q.y = value;
+                    q.t = GLib.get_monotonic_time();
+                    this._onKernelPosition(node, sl);
+                }
+            }
+        }
+    }
+
+    _kPos(node, slot) {
+        const key = this._slotKey(node, slot);
+        if (!this._kernelPos.has(key))
+            this._kernelPos.set(key, { node });
+        return this._kernelPos.get(key);
+    }
+
+    // Kernel reports a new position for `slot` on `node`: log it (for
+    // calibration) and, once calibrated for that node, move the dot that the
+    // coordinate belongs to with it (_kernelDot).  Each monitor's touch panel
+    // is its own node, so raw coordinate spaces are strictly separate and
+    // fitted independently.
+    _onKernelPosition(node, slot) {
+        const p = this._kernelPos.get(this._slotKey(node, slot));
+        if (!p || p.x === undefined || p.y === undefined)
+            return;
+        this._evPosCount++;
+        if (DEBUG_LOG && (this._evPosCount % LOG_EVERY) === 1) {
+            this._dbg(`TouchX: evpos node=${node} slot=${slot} raw=${p.x},${p.y}`);
+        }
+        const cal = this._evCalByNode?.get(node);
+        if (!cal) {
+            // The kernel position arrived before/after the stage BEGIN
+            // (async order varies): pair them here as the other direction.
+            if (this._lastShow && !p.paired &&
+                Math.abs(p.t - this._lastShow.t) < KERNEL_FRESH_MS * 1000 &&
+                this._calAgree(node, this._lastShow.x, this._lastShow.y,
+                    p.x, p.y)) {
+                p.paired = true;
+                this._calPts.push({
+                    node,
+                    x: this._lastShow.x, y: this._lastShow.y, rx: p.x, ry: p.y,
+                    sig: this._layoutSig(),
+                });
+                this._lastShow = null;
+                this._dbg(`TouchX: cal(stage-late) node=${node} raw=${p.x},${p.y}`);
+                this._evCalFit(node);
+                this._persistCalSoon();
+            }
+            return;
+        }
+        const sx = cal.ax + (p.x - cal.rx0) * cal.mx;
+        const sy = cal.ay + (p.y - cal.ry0) * cal.my;
+        const id = String(slot);
+        // A parked churn is judged here, before anything consumes the coordinate:
+        // this is the first position of the re-registered contact, and the distance
+        // from the point that contact lifted is what separates a continuing finger
+        // from a new tap elsewhere (B43-b).
+        this._resolveChurn(id, sx, sy);
+        const { dot: rip, why } = this._kernelDot(slot, sx, sy);
+        if (!rip) {
+            // Nothing accepted this coordinate: the contact it belongs to has
+            // no dot here (Clutter opened fewer contacts than the kernel did),
+            // or every candidate already has its own finger.  Counted, not
+            // printed per report: these arrive every 35 ms while a sixth finger
+            // is down, and the count is what says the route stopped feeding a
+            // stranger's cursor.
+            // But if the kernel itself says this contact is down, the missing dot
+            // is not a leftover: it is a finger Clutter never opened.  The app
+            // drawer's *folder* takes a modal grab before the press, so no
+            // TOUCH_BEGIN reaches the stage handler - and `_show` is this
+            // extension's only dot-creation path.  Measured: in one
+            // window the kernel reported 24 contacts with
+            // coordinates, `show` printed zero of them, `dropped` climbed 961 →
+            // 1153 and every lift ended `kernel release slot=0 hidden=false`.  The
+            // variant where only BEGIN is swallowed appears as
+            // `update missed slot=0` (282 lines in that session): the stage's
+            // coordinates had no owner either.
+            //
+            // Opening a dot here is not the hand-over B38 refused - a stranger's
+            // cursor is still never fed.  It happens only for a slot the kernel
+            // names as live and only when no dot holds that id, so the coordinate
+            // gets a cursor of its own, released by the existing kernel-release
+            // path (which now matches by id and bursts as usual).
+            if (this._liveSlotHas(id) &&
+                !(this._rippList ?? []).some(r => r._touchId === id)) {
+                this._show('touch', sx, sy, id, true, node);
+                // No free dot: the pool is exhausted, so this coordinate really
+                // is unroutable and must still be counted as dropped.
+                if (!(this._rippList ?? []).some(r => r._touchId === id)) {
+                    this._evRouteDrop++;
+                    if (DEBUG_LOG && (this._evRouteDrop % LOG_EVERY) === 1)
+                        this._dbg(`TouchX: route slot=${slot} -> none ` +
+                            `dropped=${this._evRouteDrop}`);
+                    return;
+                }
+                this._evRoutes++;
+                // The kernel drives this dot, so a stage update that arrives
+                // right after must not move it out from under the raw stream.
+                this._lastKernelMove = { id, t: GLib.get_monotonic_time() };
+                return;
+            }
+            this._evRouteDrop++;
+            if (DEBUG_LOG && (this._evRouteDrop % LOG_EVERY) === 1)
+                this._dbg(`TouchX: route slot=${slot} -> none ` +
+                    `dropped=${this._evRouteDrop}`);
+            return;
+        }
+
+        this._evRoutes++;
+        // Did the distance rule pick the dot the kernel slot did not
+        // name?  Only interesting while slots are real, and the one
+        // number that says how close two fingers got.
+        if (rip._touchId !== String(slot))
+            this._evRouteIdMiss++;
+        // Which rule drove this coordinate.  A named route is the normal
+        // case and is sampled; a fallback route is the interesting one -
+        // it is what hands a dot to a finger it does not belong to - so
+        // every one of them prints.
+        if (DEBUG_LOG &&
+            (why !== 'named' || (this._evPosCount % LOG_EVERY) === 1))
+            this._dbg(`TouchX: route slot=${slot} ` +
+                `dot=${(this._rippList ?? []).indexOf(rip)} ` +
+                `id=${rip._touchId} via=${why}`);
+        this._playAnimation('touch', rip, sx, sy, false);
+        this._lastKernelMove = { id: rip._touchId,
+            t: GLib.get_monotonic_time() };
+        // The kernel also has to keep this dot's watchdog alive.  A
+        // grabbed view (app drawer) delivers no TOUCH_UPDATE, so without
+        // this the deadline set at TOUCH_BEGIN runs out ~6.5 s into a
+        // contact that never lifted and bursts the dot mid-slide.
+        this._armWatchdog(rip._touchId);
+    }
+
+    // Which ripple a kernel coordinate belongs to.  The kernel names the
+    // contact by slot, and the stage's touchId is Clutter's get_slot(), i.e.
+    // the same number on this panel: the dot holding that id is the finger
+    // this coordinate came from, so identity wins first.  Nearest is kept as
+    // the fallback for the cases identity cannot answer - a device or a stage
+    // that numbers contacts differently (evroute idmiss was 1294/4888 here),
+    // a map not fitted yet, a contact noticed only through this route.  A
+    // coordinate is left unrouted when nothing accepts it - no dot, or only
+    // dots that already have their own finger feeding them.
+    // Distance alone was the rule until B36: after one finger lifted, the
+    // other finger's coordinate was handed to the *lifted* dot whenever it sat
+    // closer, so the release check saw the dot "moved" and let it live
+    // (kernel release deferred slot=0; only slot=1 coordinates
+    // followed; kernel release survived slot=0 - a cursor under
+    // the wrong finger for 1.25 s).
+    // Candidates are limited to dots something has moved inside DOT_IDLE_MS:
+    // a dot nobody drives is a contact this panel closed without naming, and
+    // leaving it in the pool means the sliding finger's coordinates go to that
+    // leftover (the live dot then looks frozen).  The named dot is preferred
+    // only while it is still being driven, so a stale dot that happens to hold
+    // this slot number cannot impersonate a live finger.  If nothing is being
+    // moved, every active dot is a candidate, so no coordinate is dropped.
+    // "Active" means holding a touch id: a pooled dot with none is never a
+    // candidate (see _setRipple).
+    // A fallback dot may not be one the kernel already claims: `via=live` fed
+    // 191 coordinates here into dots whose own finger was still down.  This
+    // panel exposes two nodes for the same controller and
+    // slot numbers collide across them, and a contact Clutter never opened
+    // (six fingers, `show slot=5` twice) has no dot of its own - so its
+    // coordinates went to whichever live dot sat closest, and that dot took two
+    // fingers' X/Y in alternating reports and never released (`route slot=3
+    // dot=0 id=0 via=live` for ~1 s beside `route slot=1 dot=0 via=named`).
+    // A dot with its own live slot gets exactly one coordinate source; a
+    // coordinate from a slot no dot claims is dropped rather than fed to
+    // someone else's cursor.
+    // Returns the dot and the rule that chose it (named | live | any | none),
+    // so the DEBUG route line can show which of them drove a coordinate.
     _layoutSig() {
         if (!this._sig)
             this._sig = this._layoutSigFresh();
@@ -1051,6 +1613,134 @@ export default class TouchXExtension extends Extension {
     // id an earlier route took over - and counting them as "another finger"
     // deferred every single-finger release by LIFT_RESOLVE_MS (measured
     // others=10 on the app drawer while only one contact was live).
+    _onKernelRelease(node, slot) {
+        const id = String(slot);
+        const dots = this._rippList ?? [];
+        let matched = null, others = 0;
+        for (const ripples of dots) {
+            if (ripples._touchId === id)
+                matched = ripples;
+            else if (ripples._touchId && this._liveSlotHas(ripples._touchId))
+                others++;
+        }
+        // The stage closing a contact just now means Clutter's touch-end for
+        // one of the touches arrived first, so this kernel release is either
+        // that same touch (already handled) or another finger's - and the
+        // matched dot cannot be the answer unless it keeps moving.
+        const justClosed = this._lastClutterClose &&
+            GLib.get_monotonic_time() - this._lastClutterClose.t <
+            LIFT_RESOLVE_MS * 1000;
+        // `live=` is what the kernel still claims after this lift: 0 means no
+        // finger is on the glass, so nothing can move a dot and the wait below
+        // is pure latency (see _resolvePendingLifts).
+        const live = this._liveSlots?.size ?? 0;
+        if (matched && (others > 0 || justClosed)) {
+            this._deferKernelRelease(matched);
+            this._dbg(`TouchX: kernel release deferred slot=${slot} ` +
+                `others=${others} justClosed=${justClosed ? 1 : 0} live=${live}`);
+            if (live === 0)
+                this._resolvePendingLifts('all lifted');
+            return;
+        }
+        // The fallback below may refuse; `held` is the dot it refused to take.
+        let held = null;
+        if (!matched) {
+            // Clutter slot != kernel slot: hide the only active dot.  With the
+            // free dots no longer counted (see _setRipple), "active" really
+            // means "a dot someone owns", so this branch can fire again - it
+            // never did while every pooled dot looked active.
+            //
+            // Not, however, when the kernel still names that dot's contact:
+            // this panel lifts contacts Clutter never opened a dot for - the
+            // drawer grab swallows their TOUCH_BEGIN - so a lift of one of them
+            // has no dot of its own, and the fallback would burst the finger
+            // that is still down.  Measured on the app drawer, three
+            // long-presses in a row: `kernel release slot=1
+            // hidden=true` while slot 0 stayed live, and 189
+            // `update missed slot=0` followed for the finger whose cursor had
+            // just been taken away under the second finger's tap
+            // (the cursor vanishes during a long press when another finger touches).  A dot whose
+            // slot the kernel claims waits for its own tracking-id event; the
+            // watchdog's `slot live` hold is what keeps it until then.
+            const active = dots.filter(r => r._touchId);
+            if (active.length === 1) {
+                if (this._liveSlotHas(active[0]._touchId))
+                    held = active[0];
+                else
+                    matched = active[0];
+            }
+        }
+        if (matched) {
+            this._releaseRipple(matched);
+            this._dbg(`TouchX: kernel release slot=${slot} hidden=true`);
+        } else
+            this._dbg(`TouchX: kernel release slot=${slot} hidden=false` +
+                (held ? ` (live dot=${dots.indexOf(held)} held)` : ''));
+        // A dot deferred earlier while another finger was down is settled here
+        // too: this lift is the one that empties the live set.
+        if ((this._liveSlots?.size ?? 0) === 0)
+            this._resolvePendingLifts('all lifted');
+    }
+
+    // Grace period for an ambiguous kernel release.  At the deadline the dot
+    // has either been moved (that finger never left: keep the dot) or been
+    // hidden by Clutter in the meantime (nothing to do), or it really was
+    // the contact that closed: burst it then.
+    // One timer per dot, not one for the whole extension: two fingers that
+    // lift a few ms apart must not cancel each other's decision.  With a single
+    // source the second release removed the first dot's timer, so that dot was
+    // never resolved at LIFT_RESOLVE_MS and stayed visible until the watchdog
+    // abandoned it - measured on the app drawer: slot 1 deferred,
+    // slot 2's release cancelled the timer, hide at
+    // 1484 ms later, a cursor nobody was touching.
+    // The dot whose lift decision is queued for this touch id, or null.  Used
+    // by the watchdog, which must not retire a dot that is still being asked
+    // about (see _watchdogTick).
+    _stopTouchWatcher() {
+        if (this._mtTimer) {
+            GLib.source_remove(this._mtTimer);
+            this._mtTimer = null;
+        }
+        // Flush the calibration we have learned before the watchers go away.
+        if (this._calSave) {
+            GLib.source_remove(this._calSave);
+            this._calSave = null;
+        }
+        this._persistCal();
+        for (const id of this._readRetries?.values() ?? [])
+            GLib.source_remove(id);
+        this._readRetries = null;
+        for (const [, s, c] of this._watchStreams ?? []) {
+            try { c?.cancel(); } catch (e) { /* ignore */ }
+            try { s.close(null); } catch (e) { /* ignore */ }
+        }
+        this._watchStreams = [];
+        // Nothing is watched any more.  `_readChunk` asks this set before parsing,
+        // so clearing it is what ends an async chain whose close() was refused
+        // because the read was still in flight.
+        this._watchedPaths = new Set();
+        // Let 'first event from <node>' be said again after a restart, or it
+        // stops meaning anything for the rest of the session.
+        this._seenNodes = null;
+        // Same for the open-failure gate: without this, a watch that cannot open
+        // a node after a restart is silent, and the journal reads as a healthy
+        // watcher with nothing behind it.
+        this._openErrLogged = false;
+        this._kernelPos = new Map();
+        this._mtNodes = new Set();
+        this._kernelFingers = 0;
+        this._liveSlots = new Set();
+        this._slotLiftAt = new Map();
+        // The feed reference belongs to the watch that is ending: comparing the
+        // next watch's raw values against a sample from a different stream would
+        // judge a new contact as "nothing learned".
+        this._lastFeed = null;
+    }
+
+    // Force-hide a dot whose TOUCH_END never arrives.  One source per touch:
+    // an incoming update only pushes the deadline (in monotonic microseconds),
+    // it never removes and creates a timer - the old shape did that once per
+    // TOUCH_UPDATE, tens of times a second.
     _styleRipple(){
 
         if (!this._rippList)
