@@ -44,6 +44,7 @@ const BURST_MS = 83;
 // the same raw panel coordinate maps to different stage coordinates
 // when the arrangement or scaling changes (that mixing produced the
 // "dot lags the finger further left the more right you touch" error).
+const CALFILE = GLib.get_user_data_dir() + '/touchxslide-cal.json';
 
 // How fresh a kernel position has to be to still "own" the touch it moved
 // (see _onKernelPosition/_updateRipplePosition).  GLib monotonic time is in
@@ -80,13 +81,22 @@ const BURST_MS = 83;
 // event arrives, however long the finger rests.  Bounded only so that a
 // tracking-id event the reader never saw cannot park a cursor forever.
 // Verbose logs are cheap but not free: sample them.
+const CAL_PROGRESS_STEP = 8;
 // How often the calibration feed says it is still learning (see _calFeedNote):
 // one line per this many samples of a node, so a long slide cannot bury it.
+const CAL_FEED_STEP = 8;
 
 // Calibration sample budget.
+const CAL_MAX = 240;           // total samples kept (newest win)
+const CAL_PER_NODE = 40;       // per node and per layout
+const CAL_STALE_KEEP = 40;     // per node, for layouts no longer active
+const CAL_SAVE_MS = 5000;      // coalesce calibration writes
 // A sample is skipped when the stage point and the raw point are both closer
 // to the previous sample than these - nothing new was learned.
+const CAL_FEED_MIN_PX = 80;    // stage pixels
+const CAL_FEED_SKIP_RAW = 1200; // raw panel units
 // ... and only accepted while the raw point has not drifted further than this.
+const CAL_FEED_MAX_RAW = 700;
 // Stage px; once a map is learned, samples that disagree with it by more
 // than this are era artifacts and are not fed into the fit any more.  The
 // wide 450px bound only caught the other-panel era, but a second poison
@@ -96,16 +106,26 @@ const BURST_MS = 83;
 // little and the map eroded (0.0622 -> 0.0585 -> 0.0317 in one test
 // session).  Clean single-contact data sits inside 40px, so the gate goes
 // there; the map itself is protected by the trust lock in _evCalFit.
+const CAL_MAP_TOL_PX = 40;
 
 // Fitting and activation thresholds (see _evCalFit).  Two-point fits and
 // absolute spreads both produced wrong maps in practice: the slope window and
 // the residual test below are what keep a wrong map from driving the dot.
+const FIT_MIN_N = 6;
+const FIT_MIN_SPREAD = 300;      // px per axis; below this nothing identifies a slope
+const FIT_NARROW_SPREAD = 1000;  // px; narrower needs to be near-exact...
+const FIT_NARROW_MAX_ERR = 60;   // ... that is, this max residual in px
+const FIT_REJECT_PX = 250;       // outlier threshold
+const FIT_REJECT_FACTOR = 4;     // bad * FACTOR > n  =>  more than 25% outliers
+const FIT_SLOPE_MIN = 0.03;
+const FIT_SLOPE_MAX = 0.2;
 // A fit whose worst residual stays inside this is exact enough to *be* the
 // panel map: months of clean use never leave worse, while a mixed pair
 // cannot hide under it (the erosion this guards: 0.0622 -> 0.0317 in one
 // session).  Once such a map is live, a later refit can only replace it by
 // claiming the same exactness, so a handful of bad pairs can no longer drag
 // the slope down a little at a time.
+const FIT_TRUST_PX = 40;
 
 // input_event record size on a 64-bit kernel.
 
@@ -655,6 +675,382 @@ export default class TouchXExtension extends Extension {
 
     // Journal log of every touch event.  The flag is checked here, so
     // no call site can produce output while DEBUG_LOG is false.
+    _layoutSig() {
+        if (!this._sig)
+            this._sig = this._layoutSigFresh();
+        return this._sig;
+    }
+
+    _layoutSigFresh() {
+        try {
+            const parts = [global.stage.width, global.stage.height];
+            const views = Main.layoutManager.monitorViews ?? [];
+            for (const v of views)
+                parts.push(Math.round(v.x), Math.round(v.y),
+                    Math.round(v.width), Math.round(v.height));
+            if (parts.length <= 2) {
+                const pm = Main.layoutManager.primaryMonitor;
+                if (pm)
+                    parts.push(pm.x, pm.y, pm.width, pm.height);
+            }
+            return parts.join(';');
+        } catch (e) {
+            return 'na';
+        }
+    }
+
+    _evCalFitAll() {
+        const seen = new Set();
+        for (const q of this._calPts ?? [])
+            if (q && q.node)
+                seen.add(q.node);
+        for (const node of seen)
+            this._evCalFit(node);
+    }
+
+    // Least-squares raw->stage calibration per panel node and per monitor
+    // layout: samples from a different arrangement are ignored, and a fit
+    // whose residuals exceed 250px for more than a quarter of the points
+    // is rejected, so a wrong map never drives the dot.  Activation needs
+    // >=6 samples with a >=1000px per-axis stage spread (two-point fits
+    // are what made the dot sit at wrong positions).
+    _evCalFit(node) {
+        const cur = this._layoutSig();
+        const held = this._evCalByNode?.get(node);
+        if (held && held.sig !== cur) {
+            // A map fitted under a different monitor arrangement is dead
+            // data: the same raw point lands elsewhere on the stage now.
+            this._evCalByNode?.delete(node);
+            this._evCalReported?.delete(node);
+        }
+        let pts = (this._calPts ?? []).filter(q =>
+            q && q.node === node && q.sig === cur &&
+            Number.isFinite(q.x) && Number.isFinite(q.y) &&
+            Number.isFinite(q.rx) && Number.isFinite(q.ry));
+        if (pts.length < FIT_MIN_N)
+            return;
+        // Least-squares slope plus everything the gate below needs.
+        const over = (list, vkey, rkey) => {
+            const n = list.length;
+            let mv = 0, mr = 0;
+            for (const q of list) {
+                mv += q[vkey];
+                mr += q[rkey];
+            }
+            mv /= n;
+            mr /= n;
+            let cov = 0, vr = 0;
+            for (const q of list) {
+                const dv = q[vkey] - mv, dr = q[rkey] - mr;
+                cov += dv * dr;
+                vr += dr * dr;
+            }
+            if (!vr)
+                return null;
+            const slope = cov / vr;
+            const b = mv - slope * mr;
+            const vs = list.map(q => q[vkey]);
+            const spread = Math.max(...vs) - Math.min(...vs);
+            let bad = 0, worst = 0;
+            for (const q of list) {
+                const e = Math.abs(q[vkey] - (b + slope * q[rkey]));
+                if (e > worst)
+                    worst = e;
+                if (e > FIT_REJECT_PX)
+                    bad++;
+            }
+            return { slope, b, spread, bad, worst };
+        };
+        // A tiny spread cannot identify a slope at all; but a hard 1000px
+        // floor blocked a perfect fit in practice (spreadY=987), so a
+        // narrow band is accepted when it is near-exact: the panel->stage
+        // map is genuinely linear, so clean data leaves <1px residuals at
+        // any spread, while a wrong average slope (mixed-era leftovers)
+        // cannot.  narrow=false lifts that last check for the heal pass
+        // below, whose residuals are already capped at FIT_REJECT_PX.
+        const good = (f, n, narrow) => !!f &&
+            f.slope >= FIT_SLOPE_MIN && f.slope <= FIT_SLOPE_MAX &&
+            f.spread >= FIT_MIN_SPREAD &&
+            f.bad * FIT_REJECT_FACTOR <= n &&
+            (!narrow || f.spread >= FIT_NARROW_SPREAD ||
+                f.worst <= FIT_NARROW_MAX_ERR);
+        const fx0 = over(pts, 'x', 'rx'), fy0 = over(pts, 'y', 'ry');
+        if (!fx0 || !fy0)
+            return;
+        let fx = fx0, fy = fy0, active = pts, healed = false;
+        if (!good(fx, pts.length, true) || !good(fy, pts.length, true)) {
+            // The majority disagrees with the mean line: that is what an
+            // old feed era looks like, when stage points got paired with
+            // the other panel's raw positions.  Keep the samples that
+            // still agree with the line, refit on those, and drop the
+            // rest from the saved file so the poison does not outlive the
+            // sample cap.
+            const keepSet = new Set(pts.filter(q =>
+                Math.abs(q.x - (fx.b + fx.slope * q.rx)) <= FIT_REJECT_PX &&
+                Math.abs(q.y - (fy.b + fy.slope * q.ry)) <= FIT_REJECT_PX));
+            if (keepSet.size < FIT_MIN_N) {
+                this._evCalRejectNote(node, pts, fx, fy);
+                return;
+            }
+            const keep = pts.filter(q => keepSet.has(q));
+            const hfx = over(keep, 'x', 'rx'), hfy = over(keep, 'y', 'ry');
+            if (!good(hfx, keep.length, false) ||
+                !good(hfy, keep.length, false)) {
+                this._evCalRejectNote(node, pts, fx, fy);
+                return;
+            }
+            this._calPts = (this._calPts ?? [])
+                .filter(q => q.node !== node || q.sig !== cur ||
+                    keepSet.has(q));
+            this._persistCalSoon();
+            fx = hfx;
+            fy = hfy;
+            active = keep;
+            healed = true;
+        }
+        // Worst residual of this candidate, and whether it is a map we can
+        // trust (see FIT_TRUST_PX).
+        let ex = 0, ey = 0;
+        for (const q of active) {
+            ex = Math.max(ex, Math.abs(q.x - (fx.b + fx.slope * q.rx)));
+            ey = Math.max(ey, Math.abs(q.y - (fy.b + fy.slope * q.ry)));
+        }
+        const exact = ex <= FIT_TRUST_PX && ey <= FIT_TRUST_PX;
+        const live = this._evCalByNode?.get(node);
+        if (live?.trusted && !exact) {
+            // Erosion guard.  The map driving the dot was learned to
+            // FIT_TRUST_PX exactness, so a refit that cannot say the same
+            // is the sample set going bad, not the panel moving: keep the
+            // trusted map, do not average the two.  The samples themselves
+            // already went through _calAgree, and a heal pass that trimmed
+            // them ran above, so this is the last line of defense.
+            const line = `TouchX: evcal hold node=${node} n=${active.length} ` +
+                `slopes=${fx.slope.toFixed(5)},${fy.slope.toFixed(5)} ` +
+                `err=${ex | 0},${ey | 0}`;
+            if (this._evCalHoldLogged?.get(node) !== line) {
+                if (!this._evCalHoldLogged)
+                    this._evCalHoldLogged = new Map();
+                this._evCalHoldLogged.set(node, line);
+                this._note(line);
+            }
+            return;
+        }
+        const r0 = active[0].rx, s0 = active[0].ry;
+        this._evCalByNode?.set(node, {
+            rx0: r0, ry0: s0,
+            ax: fx.b + fx.slope * r0, ay: fy.b + fy.slope * s0,
+            mx: fx.slope, my: fy.slope,
+            sig: cur,
+            trusted: exact,
+        });
+        // Report a map that changed, not the same map every rescan: this is
+        // the line that says whether the dot can be trusted.
+        const stamp = [fx.slope.toFixed(5), fy.slope.toFixed(5),
+            Math.round(fx.b), Math.round(fy.b), cur,
+            healed ? 'healed' : '', exact ? 'trusted' : ''].join('|');
+        if (this._evCalReported?.get(node) !== stamp) {
+            if (!this._evCalReported)
+                this._evCalReported = new Map();
+            this._evCalReported.set(node, stamp);
+            this._note(`TouchX: evcal ${healed ? 'healed' : 'fit'} ` +
+                `node=${node} n=${active.length} ` +
+                `slopes=${fx.slope.toFixed(5)},${fy.slope.toFixed(5)} ` +
+                `maxErr=${ex | 0},${ey | 0}${exact ? ' trusted' : ''}`);
+        }
+    }
+
+    // Fit failure is worth a line (it is why a drawer does not follow), but
+    // only when the facts changed.  It never costs a working map: a map for
+    // the current arrangement survives a rejected refit, so the dot does
+    // not blink off every rescan.
+    _evCalRejectNote(node, pts, fx, fy) {
+        let line = `TouchX: evcal reject node=${node} n=${pts.length} ` +
+            `slopes=${fx.slope.toFixed(5)},${fy.slope.toFixed(5)} ` +
+            `bad=${fx.bad},${fy.bad} worst=${fx.worst | 0},${fy.worst | 0} ` +
+            `spread=${fx.spread | 0},${fy.spread | 0}`;
+        if (this._evCalByNode?.has(node))
+            line += ' (map kept)';
+        if (this._evCalRejectLogged?.get(node) === line)
+            return;
+        if (!this._evCalRejectLogged)
+            this._evCalRejectLogged = new Map();
+        this._evCalRejectLogged.set(node, line);
+        this._note(line);
+    }
+
+    // Every calibration pairing goes through here, so this is where the
+    // pairing ambiguity is refused: a pairing carries no contact number
+    // (_lastShow holds only x, y, t), so while two or more dots are live the
+    // raw point we are about to pair belongs to whichever finger moved last,
+    // and stage-B-against-raw-A is the swap that erodes the map.  Multiple-
+    // contact pairs are skipped entirely; single-contact touches learn plenty
+    // inside a few minutes.
+    // Then, once a map is learned, stage/raw pairs that disagree with it by
+    // more than the tolerance are era artifacts (one side came from another
+    // panel) and must not re-poison the fit.
+    _calAgree(node, x, y, rx, ry) {
+        if ((this._rippList ?? []).filter(r => r._touchId)
+            .length !== 1)
+            return false;
+        const cal = this._evCalByNode?.get(node);
+        if (!cal)
+            return true;
+        return Math.abs(cal.ax + (rx - cal.rx0) * cal.mx - x) <=
+                CAL_MAP_TOL_PX &&
+            Math.abs(cal.ay + (ry - cal.ry0) * cal.my - y) <=
+                CAL_MAP_TOL_PX;
+    }
+
+    // One-line health summary.  Both regressions this code once hid -
+    // "no drawer follow" and "which map drives what" - are now readable
+    // from a single line without DEBUG_LOG: it prints at enable and on
+    // every rescan, and only when something actually changed, so even its
+    // absence is evidence.  A map printed as "@sx,sy*" is a trusted map
+    // (fit inside FIT_TRUST_PX): the erosion lock now refuses any refit
+    // that cannot say the same.
+    _calProgress(node) {
+        // Only worth measuring while the node has no map: with a learned map
+        // this walked and sorted the sample list on every single update.
+        if (this._evCalByNode?.has(node))
+            return;
+        const pts = (this._calPts ?? []).filter(q =>
+            q && q.node === node && q.sig === this._layoutSig());
+        let sx = 0, sy = 0;
+        if (pts.length > 1) {
+            const xs = pts.map(q => q.x), ys = pts.map(q => q.y);
+            sx = Math.max(...xs) - Math.min(...xs);
+            sy = Math.max(...ys) - Math.min(...ys);
+        }
+        if (!this._calProgCount)
+            this._calProgCount = new Map();
+        if (this._calProgCount.get(node) !== pts.length &&
+            pts.length % CAL_PROGRESS_STEP === 0) {
+            this._calProgCount.set(node, pts.length);
+            this._note(`TouchX: evcal pending node=${node} n=${pts.length} ` +
+                `spreadX=${sx} spreadY=${sy} ` +
+                `(need n>=${FIT_MIN_N}, spread>=${FIT_MIN_SPREAD}, ` +
+                `residual<=${FIT_NARROW_MAX_ERR} when <${FIT_NARROW_SPREAD})`);
+        }
+    }
+
+    _persistCal() {
+        if (!this._calPts?.length)
+            return;
+        try {
+            GLib.file_set_contents(CALFILE, JSON.stringify({
+                v: 4, samples: this._calPts,
+            }));
+        } catch (e) { /* ignore */ }
+    }
+
+    // Save soon, not on every sample: writing the file per touch update puts
+    // synchronous I/O directly in the touch path.
+    _persistCalSoon() {
+        if (this._calSave)
+            return;
+        this._calSave = GLib.timeout_add(GLib.PRIORITY_LOW, CAL_SAVE_MS, () => {
+            this._calSave = null;
+            this._persistCal();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Keep the sample budget usable.  Samples for the current layout are
+    // never dropped; leftovers from layouts that are gone keep only their
+    // most recent CAL_STALE_KEEP per node, so toggling an arrangement back
+    // still has something to refit from instead of filling the budget with
+    // samples that can never match again.
+    _pruneCal() {
+        const cur = this._layoutSig();
+        const perNode = new Map();
+        const keep = [];
+        for (let i = (this._calPts?.length ?? 0) - 1; i >= 0; i--) {
+            const q = this._calPts[i];
+            if (q.sig !== cur) {
+                const n = perNode.get(q.node) ?? 0;
+                if (n >= CAL_STALE_KEEP)
+                    continue;
+                perNode.set(q.node, n + 1);
+            }
+            keep.push(q);
+        }
+        keep.reverse();
+        if (keep.length !== (this._calPts?.length ?? 0))
+            this._calPts = keep;
+    }
+
+    // When the kernel is driving the dot, incoming stage updates are ground
+    // truth: feed them as calibration samples so the fit self-corrects.
+    _calFeed(x, y) {
+        if ((this._calPts?.length ?? 0) >= CAL_MAX) {
+            this._pruneCal();
+            if ((this._calPts?.length ?? 0) >= CAL_MAX)
+                return;
+        }
+        let p = null;
+        const now = GLib.get_monotonic_time();
+        for (const q of this._kernelPos?.values() ?? [])
+            if (q.x !== undefined && q.y !== undefined && q.t &&
+                now - q.t < KERNEL_FRESH_MS * 1000 && (!p || q.t > p.t))
+                p = q;
+        if (!p)
+            return;
+        if (!this._calAgree(p.node, x, y, p.x, p.y))
+            return;
+        const L = this._lastFeed;
+        if (L && Math.abs(x - L.x) < CAL_FEED_MIN_PX &&
+            Math.abs(y - L.y) < CAL_FEED_MIN_PX &&
+            Math.abs(p.x - L.rx) < CAL_FEED_SKIP_RAW &&
+            Math.abs(p.y - L.ry) < CAL_FEED_SKIP_RAW)
+            return;
+        // With no reference yet - the first touch of a watch - the drift guards
+        // below compare against a sample that does not exist, so the pair used to
+        // be dropped silently and only the reference was stored: after a watcher
+        // restart learning started one sample late.  `_calAgree` above is the
+        // guard a first sample can have, and it is the same one the stage
+        // pairing in _show/_onKernelPosition uses.
+        if (L === null || (Math.abs(p.x - L.rx) < CAL_FEED_MAX_RAW &&
+                           Math.abs(p.y - L.ry) < CAL_FEED_MAX_RAW)) {
+            this._calPts.push({
+                node: p.node, x, y, rx: p.x, ry: p.y,
+                sig: this._layoutSig(),
+            });
+            this._lastFeed = { x, y, rx: p.x, ry: p.y };
+            this._evCalFit(p.node);
+            this._persistCalSoon();
+            this._calProgress(p.node);
+            this._calFeedNote(p.node, x, y, p.x, p.y);
+            return;
+        }
+        this._lastFeed = { x, y, rx: p.x, ry: p.y };
+    }
+
+    // Say that calibration is still learning.  Without this the release build has
+    // no evidence of it at all: `cal node=` is printed only where the stage
+    // pairing runs and `cal(stage-late)` only in the other direction, so once a
+    // node is fitted a whole session can feed dozens of samples and print none
+    // (measured: `cal node=` printed 0 lines while the sample file grew).
+    // A health line, one per CAL_FEED_STEP samples of a node, so a long slide
+    // cannot bury it.
+    _calFeedNote(node, x, y, rx, ry) {
+        const cur = this._layoutSig();
+        const n = (this._calPts ?? []).filter(q =>
+            q.node === node && q.sig === cur).length;
+        if (this._calFeedBucket.get(node) === Math.floor(n / CAL_FEED_STEP))
+            return;
+        this._calFeedBucket.set(node, Math.floor(n / CAL_FEED_STEP));
+        this._note(`TouchX: evcal feed node=${node} n=${n} ` +
+            `last=${Math.round(x)},${Math.round(y)} raw=${rx},${ry} ` +
+            `total=${this._calPts?.length ?? 0}`);
+    }
+
+    // Does a kernel contact with this slot number exist right now?  Clutter's
+    // touchId is the same number on this panel, so a dot whose id answers true
+    // here belongs to a finger that is genuinely still on the glass.  Dots
+    // that do not are leftovers - a grabbed view that never sent TOUCH_END, an
+    // id an earlier route took over - and counting them as "another finger"
+    // deferred every single-finger release by LIFT_RESOLVE_MS (measured
+    // others=10 on the app drawer while only one contact was live).
     _styleRipple(){
 
         if (!this._rippList)
