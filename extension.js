@@ -1241,6 +1241,62 @@ export default class TouchXExtension extends Extension {
     // someone else's cursor.
     // Returns the dot and the rule that chose it (named | live | any | none),
     // so the DEBUG route line can show which of them drove a coordinate.
+    _kernelDot(slot, sx, sy) {
+        const now = GLib.get_monotonic_time();
+        const id = String(slot);
+        let named = null, namedDist = 0, live = null, liveDist = 0,
+            any = null, anyDist = 0;
+        for (const ripples of this._rippList ?? []) {
+            if (!ripples._touchId)
+                continue;
+            // A dot whose lift is still undecided (_deferKernelRelease) has
+            // been reported off the glass.  Handing it another finger's
+            // coordinate is exactly what let a deferred release survive: the
+            // check saw the dot move, kept it for DOT_IDLE_MS, and the new
+            // finger's own dot appeared beside it - two cursors in one place.
+            // Its own slot is the exception: while the kernel reports that
+            // contact, the dot really is the finger still down.
+            if (this._liftResolve?.has(ripples) &&
+                !this._liveSlotHas(ripples._touchId))
+                continue;
+            // A dot the kernel still claims has one coordinate source - its own
+            // slot.  Handing it another slot's coordinate (see the note above)
+            // makes that cursor alternate between two fingers.
+            if (ripples._touchId !== id && this._liveSlotHas(ripples._touchId))
+                continue;
+            const d = Math.abs(ripples._x - sx) + Math.abs(ripples._y - sy);
+            if (any === null || d < anyDist) {
+                any = ripples;
+                anyDist = d;
+            }
+            if ((ripples._lastMoveAt ?? 0) > now - DOT_IDLE_MS * 1000) {
+                if (live === null || d < liveDist) {
+                    live = ripples;
+                    liveDist = d;
+                }
+                if (ripples._touchId === id && (named === null || d < namedDist)) {
+                    named = ripples;
+                    namedDist = d;
+                }
+            }
+        }
+        if (named)
+            return { dot: named, why: 'named' };
+        if (live)
+            return { dot: live, why: 'live' };
+        if (any)
+            return { dot: any, why: 'any' };
+        return { dot: null, why: 'none' };
+    }
+
+    // Fingerprint of the current monitor arrangement.  The same raw
+    // coordinate maps to different stage coordinates under different
+    // layouts (e.g. when the virtual/secondary monitor is toggled or
+    // scaling changes), so calibration samples must never be mixed
+    // across layouts.
+    // Cached: every calibration sample reads it, several times per event, and
+    // it only changes when the arrangement changes.  Invalidated by
+    // monitors-changed and by the periodic rescan.
     _layoutSig() {
         if (!this._sig)
             this._sig = this._layoutSigFresh();
@@ -1617,6 +1673,19 @@ export default class TouchXExtension extends Extension {
     // id an earlier route took over - and counting them as "another finger"
     // deferred every single-finger release by LIFT_RESOLVE_MS (measured
     // others=10 on the app drawer while only one contact was live).
+    _liveSlotHas(id) {
+        for (const key of this._liveSlots ?? [])
+            if (key.slice(key.lastIndexOf('|') + 1) === id)
+                return true;
+        return false;
+    }
+
+    // This panel closes a contact without saying which finger left the
+    // glass, so a release that arrives while other touches are still live
+    // cannot be trusted: bursting right here is the "lift the later finger
+    // first and the earlier finger's dot goes off in place" failure.  Defer
+    // the decision and let the evidence settle it - a dot that keeps being
+    // moved after the release belongs to the finger still on the glass.
     _onKernelRelease(node, slot) {
         const id = String(slot);
         const dots = this._rippList ?? [];
