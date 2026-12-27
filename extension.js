@@ -54,6 +54,7 @@ const CALFILE = GLib.get_user_data_dir() + '/touchxslide-cal.json';
 const KERNEL_FRESH_MS = 120;
 // How long a deferred multi-finger release waits for evidence (a kernel
 // move proves the dot's finger is still down) before it must decide.
+const LIFT_RESOLVE_MS = 300;
 // This panel re-registers a contact it never lifted: `ABS_MT_TRACKING_ID=-1`
 // for a slot, then a *new* tracking id on that same slot within ~1 s
 // (measured on this panel: hundreds of such transitions, median gap about 300 ms).  Clutter
@@ -62,12 +63,14 @@ const KERNEL_FRESH_MS = 120;
 // down and kept sliding.  The ring painted for it fades where a finger still
 // is - the cursor read as a tap while sliding - and the real release
 // then only fires when the whole glass empties, seconds late.
+const RECHURN_MS = 700;
 // How far a re-registered contact has to be for its release ring to be judged a
 // genuine re-tap instead of a churn (see _resolveChurn).  Inside a modal grab the
 // stage never closes the id, so distance is the only evidence left, and this is
 // where it splits on this panel: measured cycles were 0-60 px
 // for 18 of them (same finger, reported again) and >=190 px for the other 8 (new
 // tap elsewhere), with nothing between 60 and 80 px.
+const CHURN_MOVE_PX = 60;
 // How long a dot may survive while nothing moves it.  The kernel counts
 // fingers, not dots, and this panel emits ABS_MT_SLOT only while contacts
 // overlap, so in a grabbed view (app drawer) a kernel release cannot name the
@@ -1784,6 +1787,224 @@ export default class TouchXExtension extends Extension {
     // really a re-registration, so it sits where a finger still is; taking it
     // back also clears the two fields `_churnRelease` searches by, so a second
     // churn cannot report the same cancellation twice.
+    _takeBackRing(ripples) {
+        for (const r of [ripples._ripple1, ripples._ripple2, ripples._ripple3]) {
+            r.remove_all_transitions();
+            r.visible = false;
+        }
+        ripples._burstUntil = null;
+        ripples._releasedSlot = null;
+    }
+
+    // Park the rings a churn may need to cancel, plus the point the contact
+    // lifted from (`lift`, the stamp of the caller's own node|slot key - see
+    // _churnRelease).  A kernel-originated dot (B42-a) lives in a view whose stage
+    // never sends TOUCH_END, so the `_stageClosed` test in `_churnRelease` cannot
+    // answer for it, and the re-registered contact's coordinates have not arrived
+    // at the tracking-id event.  The decision happens at that first coordinate
+    // (`_resolveChurn`); if none arrives within RECHURN_MS the finger stayed put
+    // and nothing else will report it, so the rings go back as a churn.
+    // All matching rings are parked together - during a slide or a rapid tap the
+    // pool holds several bursts for one id at once, and a trail of rings is what
+    // stays visible if only one of them is taken back.
+    _deferChurn(id, lift, rings) {
+        const pending = this._churnPending;
+        const old = pending.get(id);
+        if (old?.timer !== undefined)
+            GLib.source_remove(old.timer);
+        // One entry per dot.  A second park for the same id used to append the
+        // ring it already held: `_takeBackRing` clears the ownership mark, so the
+        // duplicate counted nothing, but the nearest-ring fallback scanned it
+        // twice and the park kept a list longer than what is on screen.
+        const parked = [...(old?.rings ?? [])];
+        for (const r of rings)
+            if (!parked.includes(r))
+                parked.push(r);
+        const entry = { lift, rings: parked };
+        entry.timer = GLib.timeout_add(GLib.PRIORITY_LOW, RECHURN_MS, () => {
+            const p = this._churnPending?.get(id);
+            if (!p)
+                return GLib.SOURCE_REMOVE;
+            this._churnPending.delete(id);
+            const c = this._takeBackPark(id, p.rings);
+            if (c)
+                this._dbg(`TouchX: kernel lift churned slot=${id} ` +
+                    `(no position within ${RECHURN_MS}ms, ${c} ring cancelled)`);
+            return GLib.SOURCE_REMOVE;
+        });
+        pending.set(id, entry);
+        // The journal has to show the pause: without this line a burst that is
+        // still on screen looks like a churn that was already resolved.
+        this._dbg(`TouchX: kernel lift churned slot=${id} (deferred, awaiting position)`);
+    }
+
+    // Take back every parked ring that is still animating.  Re-checks ownership
+    // markers per ring: `_show` clears them when a dot is handed to a new finger,
+    // and a fade that already finished is not something we cancelled.
+    _takeBackPark(id, rings) {
+        const now = GLib.get_monotonic_time();
+        let n = 0;
+        for (const ripples of rings) {
+            if (ripples._releasedSlot !== id || !ripples._burstUntil)
+                continue;
+            if (now > ripples._burstUntil)
+                continue;
+            this._takeBackRing(ripples);
+            n++;
+        }
+        return n;
+    }
+
+    // Judge a parked churn by how far the re-registered contact actually moved:
+    // its first coordinate against the point it lifted from.  Near = the contact
+    // never left, so every ring parked for it was painted under a finger that is
+    // still down and goes back.  Far = a new touch elsewhere, whose fade the user
+    // asked for and must survive.  Manhattan, like `_kernelDot`.
+    // Returns true when the parked decision was consumed as a churn.
+    _resolveChurn(id, sx, sy) {
+        const p = this._churnPending?.get(id);
+        if (!p)
+            return false;
+        if (p.timer !== undefined)
+            GLib.source_remove(p.timer);
+        this._churnPending.delete(id);
+
+        // Lift coordinates are raw panel values; map them with the fit of the
+        // node that lifted, so the comparison happens in stage pixels.
+        let d = null;
+        const cal = this._evCalByNode?.get(p.lift?.node);
+        if (cal && p.lift?.x !== undefined && p.lift?.y !== undefined)
+            d = Math.abs(sx - (cal.ax + (p.lift.x - cal.rx0) * cal.mx)) +
+                Math.abs(sy - (cal.ay + (p.lift.y - cal.ry0) * cal.my));
+        else if (p.rings.length)
+            // No lift position (a contact lifted before it reported coordinates)
+            // or no map for that node: the nearest parked ring is the floor this
+            // rule had before B43-b.
+            for (const r of p.rings) {
+                const dd = Math.abs(sx - r._x) + Math.abs(sy - r._y);
+                if (d === null || dd < d)
+                    d = dd;
+            }
+        if (d === null)
+            return true;          // nothing to judge: drop the park quietly
+
+        if (d <= CHURN_MOVE_PX) {
+            const c = this._takeBackPark(id, p.rings);
+            this._dbg(`TouchX: kernel lift churned slot=${id} ` +
+                (c ? `(near ${Math.round(d)}px, ${c} ring cancelled)`
+                   : `(near ${Math.round(d)}px, nothing to cancel)`));
+            return true;
+        }
+        this._dbg(`TouchX: kernel lift re-tap slot=${id} ` +
+            `(moved ${Math.round(d)}px, ring kept)`);
+        return false;
+    }
+
+    // A kernel contact that lifts and immediately gets a new tracking id on the
+    // same slot did not leave the glass (see RECHURN_MS): the panel re-registers
+    // it, Clutter sends a fresh TOUCH_BEGIN, and the finger keeps sliding.  The
+    // release we saw for it is therefore not a release: drop any decision still
+    // queued for that dot, and take back a ring that was already painted.  What
+    // separates this from a genuine quick re-tap is the stage: a real lift is
+    // followed by a TOUCH_END that names this id, a churn is not - measured in
+    // the drawer/menu window (`deferred slot=1` and
+    // `reuse slot=1 dropped dot=1 pending=yes` every ~230 ms, no `hide slot=1`
+    // in between, the ring finally painting 1.35 s late).
+    // `lift` is the stamp of the *caller's* `node|slot` key: slot numbers are
+    // per node, and this panel exposes two nodes for the same controller
+    // and so searching `_slotLiftAt` by slot number alone -
+    // the shape B43-b had - lets one node's lift become the reference for the
+    // other node's contact and mis-judges a 35 px move as a far re-tap.
+    // The close has to be read from `_stageClosed`, not from `_lastClutterClose`:
+    // the kernel release this panel answers first has already freed the dot, so
+    // the `_hideRipple` that would record the close finds nothing.  Measured:
+    // 185 rings were taken back and 180 of them belonged to contacts the stage
+    // had closed inside the window - the guard was blind for every release the
+    // kernel answered first, which is what made a quick re-tap erase the
+    // previous tap's fade (the previous animation cut by a fast tap); the fade
+    // survived only the 8 times Clutter's TOUCH_END beat the kernel lift.
+    _churnRelease(slot, lift) {
+        const id = String(slot);
+        const now = GLib.get_monotonic_time();
+        const closed = this._stageClosed?.get(id);
+        if (closed !== undefined && now - closed <= RECHURN_MS * 1000) {
+            // The stage named this id as closed before the re-registration: a
+            // real release followed by a quick new touch, not a contact that
+            // never left.  Its fade is the ring the user just asked for, and
+            // the journal has to say so - without this line a kept ring looks
+            // in the log like a churn that had nothing to undo.
+            this._dbg(`TouchX: kernel lift re-tap slot=${id} ` +
+                `(stage closed ${Math.round((now - closed) / 1000)}ms ago, ring kept)`);
+            return false;
+        }
+
+        const pend = this._pendingLiftFor(id);
+        if (pend) {
+            const timer = this._liftResolve?.get(pend);
+            if (timer !== undefined)
+                GLib.source_remove(timer);
+            this._liftResolve?.delete(pend);
+            pend._liftDeferredAt = null;
+            pend._liftResolveUntil = null;
+            // Marks the dot as "the same finger, still down", so the stage
+            // BEGIN that follows does not push it aside (see _show).
+            pend._churnAt = now;
+            this._dbg(`TouchX: kernel lift churned slot=${id} ` +
+                `(re-registered, decision dropped)`);
+            return true;
+        }
+        let parked = null, cancelled = false;
+        for (const ripples of this._rippList ?? []) {
+            if (ripples._releasedSlot !== id || !ripples._burstUntil)
+                continue;
+            const age = now - (ripples._lastReleaseAt ?? 0);
+            if (age > RECHURN_MS * 1000)
+                continue;
+            // A burst whose fade has already finished is not on screen, so
+            // there is nothing to take back: saying "cancelled" for it would
+            // be a lie in the journal.
+            if (now > ripples._burstUntil)
+                continue;
+            // B43-b: park every ring this id painted that is still animating and
+            // decide once, by where the contact lifted.  Only kernel-originated
+            // rings wait: a stage-owned one still has the END rule behind it, and
+            // B40-b's immediate cancellation of the ring under the finger is what
+            // keeps a slide from bursting along its path.
+            if (ripples._releasedKernel) {
+                parked ??= [];
+                parked.push(ripples);
+                continue;
+            }
+            if (cancelled)
+                continue;
+            cancelled = true;
+            this._takeBackRing(ripples);
+            this._dbg(`TouchX: kernel lift churned slot=${id} ` +
+                `(re-registered, ring cancelled ${Math.round(age / 1000)}ms after release)`);
+        }
+        if (parked) {
+            this._deferChurn(id, lift, parked);
+            return true;
+        }
+        if (cancelled)
+            return true;
+        // A dot that still holds this id, with nothing queued or painted for it:
+        // the kernel release could not match it (its id is a Clutter slot this
+        // panel does not name as a kernel slot), and the stage did not close it
+        // either - so it is the same finger, still down.  Marking it is what
+        // keeps `_show` from pushing it aside on the fresh TOUCH_BEGIN: without
+        // the mark all three actors are hidden and re-shown once per cycle and
+        // the cursor flickers while the finger never left the glass:
+        // `reuse slot=1 dropped dot=1 pending=yes` every ~230 ms).
+        const owner = (this._rippList ?? []).find(r => r._touchId === id);
+        if (owner) {
+            owner._churnAt = now;
+            this._dbg(`TouchX: kernel lift churned slot=${id} (continuing, dot kept)`);
+            return true;
+        }
+        return false;
+    }
+
     _deferKernelRelease(ripples) {
         const deferT = GLib.get_monotonic_time();
         // The deadline itself is kept on the dot so a sweep (below) and the
