@@ -25,10 +25,12 @@ const TOUCH_EVENT_NAMES = {0: 'BEGIN', 1: 'UPDATE', 2: 'END', 3: 'CANCEL'};
 // Safety net: if a touch's TOUCH_END never arrives (long-press menus,
 // browser touch grabs, ...), force-hide its dot after this many ms
 // of inactivity.
+const WATCHDOG_MS = 500;
 // A touch held this long without moving is treated as a long-press (menu
 // grab): its dot gets one extra WATCHDOG_MS window before being hidden,
 // because the shell may swallow its TOUCH_END until the menu closes.  The
 // release burst itself is the same for every kind of touch.
+const LONG_PRESS_MS = 600;
 // Length of the release burst in units of `settings.time`: ring 1 runs
 // 0 + 60, ring 2 2 + 70, ring 3 3 + 80, so ring 3 is the last to finish at
 // 83.  With time=8 that is 664 ms.  While any ring is still animating the dot
@@ -76,11 +78,13 @@ const KERNEL_FRESH_MS = 120;
 // resting finger does *not* keep its dot fed - the panel reports X/Y only when
 // the contact moves (a slot can stay live for seconds without a report) - so
 // this bound applies to a dot whose slot the kernel no longer reports.
+const DOT_IDLE_MS = 2000;
 // How long a dot the kernel *still names* is held without movement.  This is
 // not the same question as above: the kernel says the contact is on the glass,
 // so nothing here proves it lifted and the dot must stay until the tracking-id
 // event arrives, however long the finger rests.  Bounded only so that a
 // tracking-id event the reader never saw cannot park a cursor forever.
+const HOLD_MAX_MS = 10000;
 // Verbose logs are cheap but not free: sample them.
 const CAL_PROGRESS_STEP = 8;
 // How often the calibration feed says it is still learning (see _calFeedNote):
@@ -1741,6 +1745,174 @@ export default class TouchXExtension extends Extension {
     // an incoming update only pushes the deadline (in monotonic microseconds),
     // it never removes and creates a timer - the old shape did that once per
     // TOUCH_UPDATE, tens of times a second.
+    _armWatchdog(touchId) {
+        let info = this._touchInfo.get(touchId);
+        if (!info) {
+            // A touch we are only now noticing cannot be a long-press.
+            info = { t0: GLib.get_monotonic_time(), x0: 0, y0: 0, moved: true };
+            this._touchInfo.set(touchId, info);
+        }
+        const now = GLib.get_monotonic_time();
+        info.deadline = now + WATCHDOG_MS * 1000;
+        // Every caller has just moved this dot (show, stage update, kernel
+        // route), so this doubles as the per-dot "still being driven" stamp
+        // the tick needs to tell a paused finger from a leftover dot
+        // (see DOT_IDLE_MS).
+        info.lastMoveAt = now;
+        if (!this._active.has(touchId))
+            this._scheduleWatchdog(touchId, WATCHDOG_MS);
+    }
+
+    // ms, never the microsecond differences of monotonic time
+    _scheduleWatchdog(touchId, ms) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            Math.max(16, Math.round(ms)), () => this._watchdogTick(touchId));
+        this._active.set(touchId, id);
+    }
+
+    _watchdogTick(touchId) {
+        this._active.delete(touchId);
+        const info = this._touchInfo.get(touchId);
+        if (!info)
+            return GLib.SOURCE_REMOVE;
+
+        const now = GLib.get_monotonic_time();
+        if (info.deadline > now) {
+            // The finger is still moving; wait out the rest of the window.
+            this._scheduleWatchdog(touchId, (info.deadline - now) / 1000);
+            return GLib.SOURCE_REMOVE;
+        }
+
+        // A finger being down somewhere is not evidence that THIS dot's
+        // contact is still on the glass.  Ask the kernel about the slot this
+        // dot holds: while that slot is reported, the dot really is a finger
+        // still down (a paused one, or a grabbed view that delivers no
+        // TOUCH_UPDATE), so hold it for as long as the kernel claims it.
+        //
+        // The count was the rule until B38 and it held dots that had no
+        // contact at all: a TOUCH_BEGIN that arrives after its own slot
+        // lifted (this panel emits the stage event late, 18 times in a 240 s
+        // drawer session) created a dot nobody could move, and every finger
+        // elsewhere kept it visible for the full 2 s - 2.87 s once (
+        // show slot=4, that slot's TRACKING_ID gone just before).  Such a
+        // dot is also a fallback candidate, so it stole the live finger's
+        // coordinates and inflated the `others` count that decides whether a
+        // release is ambiguous.
+        //
+        // B38-a capped the hold at DOT_IDLE_MS, and that retired a cursor that
+        // was still under a finger: a resting contact sends no X/Y at all on
+        // this panel, so a press held past 2 s looked idle.  Measured
+        // `watchdog abandon (idle=2002ms, slot live)` repeatedly,
+        // each one followed by `kernel release slot=N
+        // hidden=false` - the press ended with no burst at all.  HOLD_MAX_MS is
+        // the ceiling now, and it is only there for a tracking-id event the
+        // reader never saw.
+        const idle = now - (info.lastMoveAt ?? info.t0);
+
+        // A lift decision for this dot is still queued.  The defer exists to
+        // ask whether a coordinate arrives for it, and retiring the dot here
+        // cancels that question - `_releaseRipple` clears the pending timer -
+        // so the release burst would never paint.  Measured: `kernel release
+        // deferred slot=0 others=1 live=1` 73 ms before
+        // `watchdog abandon (idle=500ms, slot lifted)` ->
+        // `hide slot=0 (silent)`, repeatedly:
+        // the finger stopped moving, lifted while another was still down, and
+        // its dot disappeared without a ring.  Hold until the decision answers.
+        const pending = this._pendingLiftFor(touchId);
+        if (pending) {
+            this._dbg(`TouchX: watchdog held (lift pending) slot=${touchId} ` +
+                `idle=${Math.round(idle / 1000)}ms ` +
+                `resolveIn=${Math.round(((pending._liftResolveUntil ?? 0) - now) / 1000)}ms`);
+            info.deadline = now + WATCHDOG_MS * 1000;
+            this._scheduleWatchdog(touchId, WATCHDOG_MS);
+            return GLib.SOURCE_REMOVE;
+        }
+
+        const ownLive = this._liveSlotHas(touchId);
+        if (ownLive && idle < HOLD_MAX_MS * 1000) {
+            info.holds = (info.holds ?? 0) + 1;
+            this._dbg(`TouchX: watchdog held (slot live) slot=${touchId} ` +
+                `hold=${info.holds} idle=${Math.round(idle / 1000)}ms ` +
+                `fingers=${this._kernelFingers}`);
+            info.deadline = now + WATCHDOG_MS * 1000;
+            this._scheduleWatchdog(touchId, WATCHDOG_MS);
+            return GLib.SOURCE_REMOVE;
+        }
+
+        // Hide without a burst whenever the kernel has an opinion about this
+        // slot: it still claims the contact (a resting finger whose release
+        // never arrives), or it has named this slot as lifted and the dot is
+        // one that was born after the contact left the glass.  Neither is a
+        // release the user can see, and bursting paints a ring where no finger
+        // was.  A lift a slot-reporting kernel announces goes through
+        // _onKernelRelease and bursts there; this tick only cleans up what that
+        // path missed.  A kernel that never names contacts keeps the old
+        // give-up: its dot is a release the stage never reported, and bursts.
+        const abandoned = ownLive || (this._slotAware ?? false);
+        if (abandoned) {
+            // Reaching this while the slot is still live means the hold ran
+            // past HOLD_MAX_MS: the kernel claims a contact that never sent a
+            // tracking-id event again, which is a stuck slot, not a finger.
+            this._dbg(`TouchX: watchdog abandon (idle=${Math.round(idle / 1000)}ms, ` +
+                `${ownLive ? 'slot live past hold limit' : 'slot lifted'}) slot=${touchId}`);
+        } else {
+            this._dbg(`TouchX: watchdog give-up slot=${touchId}`);
+        }
+
+        // Might still be held down (menu grab swallows the release): one more
+        // window before treating it as a released long-press.  Only for a
+        // give-up, where the kernel says nothing is down but this dot was
+        // stationary - in the abandon case the kernel has named this slot as
+        // lifted, so there is nothing to wait for.
+        const longPress = !abandoned && !info.moved &&
+            (now - info.t0) >= LONG_PRESS_MS * 1000;
+        if (longPress && !info.rearmed) {
+            this._dbg(`TouchX: watchdog grace slot=${touchId}`);
+            info.rearmed = true;
+            info.deadline = now + WATCHDOG_MS * 1000;
+            this._scheduleWatchdog(touchId, WATCHDOG_MS);
+            return GLib.SOURCE_REMOVE;
+        }
+
+        // An abandoned dot is not a lift anyone saw: the kernel either named
+        // this slot as lifted (and _onKernelRelease already burst the dot it
+        // matched, so this one is a leftover nobody named) or never cleared it
+        // at all.  Neither paints a ring.  A give-up - a kernel that never
+        // names contacts - is a release the stage failed to report, and bursts.
+        this._dbg(`TouchX: watchdog hide slot=${touchId}`);
+        this._hideRipple(touchId, !abandoned);
+        return GLib.SOURCE_REMOVE;
+    }
+
+    _disarmWatchdog(touchId) {
+        const id = this._active.get(touchId);
+        if (id !== undefined) {
+            GLib.source_remove(id);
+            this._active.delete(touchId);
+        }
+    }
+
+    // The ripple machinery has to come down the same way whether the setting
+    // was turned off or the extension is disabled: two hand-copies drifted in
+    // ordering, and anything added to one side missed the other.
+    _clearStaleDots() {
+        const now = GLib.get_monotonic_time();
+        for (const ripples of this._rippList) {
+            // A dot with no owner is a contact this panel closed without
+            // naming, so its ring 1 is parked somewhere nobody is touching.
+            // Except while it is bursting: that ring 1 is the release of a
+            // finger that really left, and switching it off mid-fade is the
+            // "the next tap cuts the previous release" symptom (measured:
+            // measured: dozens of bursts cut, median 365 ms into the
+            // 664 ms burst).
+            if (!ripples._touchId && ripples._ripple1.visible &&
+                (ripples._burstUntil ?? 0) <= now) {
+                ripples._ripple1.remove_all_transitions();
+                ripples._ripple1.visible = false;
+            }
+        }
+    }
+
     _styleRipple(){
 
         if (!this._rippList)
