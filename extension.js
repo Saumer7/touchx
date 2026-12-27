@@ -40,6 +40,7 @@ const BURST_MS = 83;
 // Release default: quiet.  The per-event trace costs thousands of journal
 // lines per session; set true (and re-login) to get it back:
 //   journalctl --user -g 'TouchX' -b
+const DEBUG_LOG = false;
 // Persisted raw->stage calibration so a new login does not have to
 // relearn from two touches. Delete the file to force relearning.
 // v4: every sample carries a fingerprint of the monitor layout, because
@@ -89,6 +90,7 @@ const DOT_IDLE_MS = 2000;
 // tracking-id event the reader never saw cannot park a cursor forever.
 const HOLD_MAX_MS = 10000;
 // Verbose logs are cheap but not free: sample them.
+const LOG_EVERY = 32;
 const CAL_PROGRESS_STEP = 8;
 // How often the calibration feed says it is still learning (see _calFeedNote):
 // one line per this many samples of a node, so a long slide cannot bury it.
@@ -686,6 +688,22 @@ export default class TouchXExtension extends Extension {
 
     // Journal log of every touch event.  The flag is checked here, so
     // no call site can produce output while DEBUG_LOG is false.
+    _dbg(msg) {
+        if (DEBUG_LOG)
+            console.log(msg);
+    }
+
+    // Health lines: rare, and the only output worth having once the trace
+    // above is switched off.  "which map drives the dot, why a gate refused,
+    // lost access" - losing these made the release un-diagnosable.
+    _note(msg) {
+        console.log(msg);
+    }
+
+    // Watch the kernel touch device so we see the real release even when
+    // the shell swallows TOUCH_END (long-press grabs, menus, ...).
+    // Only MT-capable nodes matter (sysfs capabilities/abs bits 53/54/57);
+    // re-scan periodically because device numbers churn on reconnects.
     _startTouchWatcher() {
         // Re-entrant on purpose: a second call (accumulated setting handler,
         // toggle while still on) used to reset _watchStreams without closing
@@ -1533,6 +1551,62 @@ export default class TouchXExtension extends Extension {
     // absence is evidence.  A map printed as "@sx,sy*" is a trusted map
     // (fit inside FIT_TRUST_PX): the erosion lock now refuses any refit
     // that cannot say the same.
+    _stateNote() {
+        const maps = [...(this._evCalByNode ?? [])]
+            .map(([n, m]) => `${n.replace(/^\/dev\/input\//, '')}@` +
+                `${(m.mx ?? 0).toFixed(4)},${(m.my ?? 0).toFixed(4)}` +
+                (m.trusted ? '*' : ''))
+            .join(' ');
+        const line = `TouchX: state watch=${this._watchOk ? 'ok' : 'off'} ` +
+            `nodes=${this._watchedPaths?.size ?? 0} ` +
+            `maps=${maps.length ? maps : 'none'} ` +
+            `samples=${this._calPts?.length ?? 0} sig=${this._layoutSig()}`;
+        if (this._stateLine === line)
+            return;
+        this._stateLine = line;
+        this._note(line);
+    }
+
+    // Routing health, from the same one-line-per-change discipline as
+    // _stateNote: the release build has DEBUG_LOG off, so without this the
+    // journal holds no evidence at all about how coordinates are being
+    // routed.  'slots' is proof the ABS_MT_SLOT parse is alive (a panel that
+    // really never names a contact prints eventN:0 only, and nearest-dot is
+    // then the only possible rule); 'idmiss' counts the coordinates the
+    // distance rule gave to a dot the kernel slot did not name - the one
+    // number that says how close two fingers got, and the only runtime check
+    // on the swap that nearest-dot can still get wrong.  'dropped' counts the
+    // coordinates no dot accepted: a stable nonzero dropped with idmiss 0
+    // means the kernel reported contacts Clutter never opened and they are
+    // being ignored rather than fed to another finger's cursor.  Prints at enable
+    // and on every rescan, and only when slots, idmiss or the dropped bucket
+    // changed.
+    _evRouteNote() {
+        const slots = [...(this._evSlots ?? [])]
+            .map(([n, s]) => `${n.replace(/^\/dev\/input\//, '')}:` +
+                [...s].sort((a, b) => a - b).join('/'))
+            .join(' ');
+        const miss = this._evRouteIdMiss ?? 0;
+        const drop = this._evRouteDrop ?? 0;
+        // The bucket, not the count: `dropped` climbs every report while a
+        // stranger's coordinates are being refused, and the line would print once
+        // per report if it keyed on the number.  Keying on slots+idmiss alone left
+        // a session that was losing coordinates looking healthy.
+        const bucket = drop === 0 ? '0'
+            : drop < 100 ? 'few' : drop < 1000 ? 'some' : 'many';
+        const key = `${slots} miss=${miss ? (miss < 10 ? 'few' : 'many') : '0'} ` +
+            `drop=${bucket}`;
+        if (this._evRouteKey === key)
+            return;
+        this._evRouteKey = key;
+        this._note(`TouchX: evroute slots=${slots.length ? slots : 'none'} ` +
+            `routes=${this._evRoutes ?? 0} idmiss=${miss} ` +
+            `dropped=${drop}`);
+    }
+
+    // Log how far calibration is from activating: the gate that refused a
+    // node is the reason a drawer does not follow, so it must survive DEBUG_LOG
+    // being off.
     _calProgress(node) {
         // Only worth measuring while the node has no map: with a learned map
         // this walked and sorted the sample list on every single update.
