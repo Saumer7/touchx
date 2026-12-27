@@ -5,8 +5,8 @@
     "buymeacoffee": "neuromorph"
   },
   "gettext-domain": "touchx",
-  "settings-schema": "org.gnome.shell.extensions.touchx",
-  "name": "Touch X",
+  "settings-schema": "org.gnome.shell.extensions.touchxslide",
+  "name": "Touch X Slide",
   "shell-version": [
     "45",
     "46",
@@ -16,6 +16,6 @@
     "50"
   ],
   "url": "https://github.com/neuromorph/touchx",
-  "uuid": "touchx@neuromorph",
+  "uuid": "touchxslide@local",
   "version": 12
 }

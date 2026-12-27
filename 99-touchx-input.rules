@@ -1,0 +1,5 @@
+# TouchX slide: allow reading the touchscreen /dev/input/event* nodes.
+# (mutter keeps its own access via logind; this only adds an ACL bit.)
+# Scoped to touchscreens on purpose: an unscoped MODE on every event node
+# also makes every input node's keystrokes readable by any logged-in user.
+ACTION=="add", SUBSYSTEM=="input", ENV{ID_INPUT_TOUCHSCREEN}=="1", MODE="0666"
